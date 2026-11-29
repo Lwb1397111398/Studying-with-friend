@@ -9,6 +9,7 @@
 | --- | --- |
 | 章目录页 | 路由 `BOOK/{bookId}`；书架点书进入（**2026-11-15 起：有阅读记忆的书从书架点书直接进阅读页，章目录页改从书架长按菜单「查看章节目录」进入**）；**P5 章节树**：`byBookTreeFlow` 全行投影（章+节）→ `buildChapterTree` 按 parentOrder 挂接（防御：越界/null 挂前最近 level1、零 level1 扁平自成树）→ `flattenTree` 拍平渲染，章行尾「展开/收起小节」箭头（无节行不显示）；**校准徽标**「✓ 已按目录校准」（任一行 calibrated=true 即显示）；章行 = 序号/标题/一行摘要/在读·读完·未读徽标/本章包徽标，行尾操作按数据推导：未粗读→"粗读"、中断或断点数据（READING+gist 空）→"继续"、已完成→"重读"、进行中→"进度 x/y+停止"；**节行**（level=2）= 缩进小字次级样式，无粗读按钮，点击=目录锚跳父章+highlight 滚动定位；点行进阅读页；**顶栏搜索图标（v7）→ Routes.SEARCH 全书搜索页** |
 | 翻页模式（2026-11-15 体验优化轮） | settings 键 `read_page_mode`（SettingsRepository readPageModeFlow/saveReadPageMode），**FontSizeSheet 底部 Switch 开关即开即存即生效**；关（默认）= 上下滚动、单击正文切沉浸（v7 原行为）；开=**点屏幕左 1/3 上一屏、右 1/3 下一屏、中间切沉浸** + **左右滑超 1/6 屏宽翻页**（滑向左=下一屏）；翻页=LazyColumn `animateScrollBy(±视口高×0.88, tween 340ms FastOutSlowIn)` 平滑滚动留 12% 重叠方便接读；滚停后位置记忆照常写库（翻页停留处即新的续读点）；实现：ReadScreen `turnPage/handleBodyTap` 局部函数 + LazyColumn `pointerInput(pageMode)` 两段手势（detectHorizontalDragGestures 累积消费水平拖动，竖滚不受影响）+ `onSizeChanged` 采正文宽；**ParaRow/SelectableText 的 onTap 升级为 `(Offset) -> Unit` 透传文本内点击坐标**（SelectableText detectTapGestures 消费 tap 的既有关必须从这里透传——划词泵坑的翻页版）；图行点击仍被 FigureRow 消费（预览），翻页靠滑动 |
+| 指读模式（2026-11-29 组合版） | settings 键 `read_finger_trace`（readFingerTraceFlow/saveReadFingerTrace，**默认关**——改变基础滚动习惯，与翻页模式默认开不同）；开=**单指划动一律拦截**（屏幕纹丝不动，手指沿行划线指读）+ **点按放行给翻页分区**（左 1/3 上一屏/右 1/3 下一屏/中间切沉浸，`handleBodyTap` 分区与翻页模式开关解耦——点一下翻页是指读的翻页主路径）+ **双指划动放行给 LazyColumn 滚动**；判定收口 `FingerTraceGate` 纯函数（FingerTraceGate.kt，8 例单测）：单指累计位移 > `touchSlop×3`（约 24dp）→ 锁定拦截（粘性，划到行尾停住抬起总位移早已超阈值判「划」不判「点」）；第二根手指锁定前落下 → 全程放行（双指滚动中途抬一根不卡顿）；锁定后补手指仍拦截；**拦截必须走 Initial pass 父先于子消费**（Main pass 外层抢不过 LazyColumn 内层 scrollable，划词把手事件泵同款先例）；拦截连 up 一起消费（内层 detectTapGestures 见消费过的 up 不判 tap，防划线停在行尾误翻页）；划词把手拖动中不拦（`selectionDraggingLatest` rememberUpdatedState 快照，不作 pointerInput key 防拖动中重启打断手势），让把手泵自己消费防滚；长按取词/听书/讲解卡零影响（按住不动位移 0 不拦截） |
 | 全书搜索（v7） | `SearchScreen.kt`：输入防抖 300ms → `paragraphDao.searchInBook(bookId, escapeLikePattern(q), limit=200)`（LIKE 含匹配 + %/_/\ 转义 ESCAPE '\'，join chapters 按章序段序排列）；结果行 = 章名 + 命中片段（首个命中位前后各 24 字，片段内全部命中词 primaryContainer 染色，snippet 内部函数）；点结果 → `Routes.read(chapterId, paraId=paraId)` 跳阅读页（scrollParaId 锚滚动，优先级最高）；入口在章目录页顶栏 |
 | 阅读位置记忆（v7） | 进章即 `bookDao.markReading`（books.lastReadChapterId/lastReadAt——书架继续读+排序）；滚动停止（snapshotFlow isScrollInProgress filter !it）经 itemKey "p{id}" 反查可视首段的段 idx → `chapterDao.updateLastReadPara` 写库（appScope 退页不取消）；重进恢复优先级：搜索 paraId > 节锚 highlight > lastReadParaIdx（scrollToItem 静默失败可接受）；图行/要点卡不是位置锚自动跳过 |
 | 阅读页 | 顶栏章标题+返回+**目录按钮（v7）**+上/下章+**Aa 字号按钮**；标题下小字「书名 · 已读 x/y 章」（getProgressFlow 首个消费方，标记读完即时刷新）；**P7 观感**：段落无分隔线；正文字号 **14-30sp 无级（v7，旧四档 16/18/20/22 天然兼容）+行距 1.4-2.2 倍（默认 1.7）**，FontSizeSheet 双 Slider 即拖即预览、关弹层统一存库（settings 表 KV `read_font_size`/`read_line_height`，「恢复默认」= 18/1.7）；**阅读体验轮（2026-11-21）排版重做**：正文首行缩进两字（TextIndent firstLine=2×字号）、段间 16dp（原 24dp 收紧）、章内节标题走标题样式（第X节级=字号+2 加粗主色+上留白 18dp；一、/（一）/1. 级=加粗，判级纯函数 ParaHeadings.level，误杀兜底=超 40 字或含句号逗号正文标点不判标题）、**「已跳过」标签与半透明删除**（SKIP 段正常渲染，老板拍板）、**「★ 讲/合并讲」胶囊删除**（why 收成一行「◆ 」主色小字）；本章要点卡默认收起「要点」chip；role=TOC/FOOTNOTE/FRONT/BACK 次级样式（ReadStyles.isSecondaryRole）；**章尾「下一章」卡片**（NextChapterCard，点卡片直接进下一章，与顶栏左右箭头双入口）；**P5 highlight 定位** + **v7 scrollParaId 搜索锚**（优先级最高）+ **v7 位置记忆恢复**（第九波 freshOpen=true 的箭头/章尾卡/抽屉跳章落章头不恢复）；**v7 屏幕常亮**（DisposableEffect FLAG_KEEP_SCREEN_ON，离页清除）；**P4-D 示意图混排**（buildReadRows/FigureRow/预览，详见下）；**第九波章扉页**（ChapterHero 恒为 head item 0，splitChapterTitle 拆编号眉+章名，见最后更新） |
@@ -44,6 +45,7 @@ ui/screens/SearchScreen.kt      全书搜索页
 ui/screens/QuickQaSheet.kt      随手问流式问答弹层
 ui/screens/FigureGallery.kt     插图混排与全屏预览
 ui/screens/PageTurn.kt          B 形态翻页落点估算纯函数（估算+锚行首）
+ui/screens/FingerTraceGate.kt   指读闸门纯函数（划线锁定拦截/点按放行/双指放行，粘性到手势结束）
 ui/nav/AppNav.kt                BOOK/READ/SEARCH 路由（与 M0 共享）
 data/study/RoughReadPlanner.kt  粗读流水线 run() 入口
 data/study/RoughReadRunner.kt   粗读全局单例状态机
@@ -108,6 +110,7 @@ test/.../ReadStylesTest.kt         3 例（P5-F 次级角色四值 true/BODY/未
 test/.../ReadScreenRowsTest.kt     9 例（P4-D：无图恒等/锚后插/ord=-1 三态/clamp 页末/同锚 DAO 序稳定/null 页码回退/采样真值表）
 test/.../SelectionBoundsTest.kt    15 例（P7：中文单字/ASCII 连续词/CJK 夹数字/标点单字/越界 coerce/句扩展/句尾吸引号/无标点整段/换行收句/句首右弯引号跳过/句末标点收句/冒号引语/词范围扩句/空串）
 test/.../QuickQaMessagesTest.kt    4 例（P7：首轮全上下文/追问仅正文/历史裁最近 10 轮/长字段截断）
+test/.../FingerTraceGateTest.kt    8 例（指读闸门：点按低于阈值不放拦/按住不动不拦/划线超阈值锁定/累计位移判「划」不判「点」/双指锁定前放行粘性/锁定后补手指仍拦/reset 复位/锁定后 note 双指被忽略）
 ```
 
 ## 设计决策（与踩坑）
@@ -157,6 +160,8 @@ test/.../QuickQaMessagesTest.kt    4 例（P7：首轮全上下文/追问仅正�
 - **Runner/Planner 模式复用**：ChatJsonFn 构造注入 + StudyApp 单例 + StateFlow 五态 + 全局互斥——M4b 批量讲解队列沿用同一互斥纪律（讲解与粗读互斥或排队由 M4b 计划定）
 
 ## 最后更新
+
+- 2026-11-29 **指读模式（老板诉求「想用手指点着读，单指不能动屏幕」；AskUserQuestion 拍板组合版——单指划动忽略+点按翻页+双指滚动兜底，双指方案是老板原案、点按翻页是 AI 建议的翻页主路径）**：①**数据层**——`read_finger_trace` settings 键（默认关：改变基础滚动习惯，与翻页模式默认开不同）。②**手势层**——ReadScreen LazyColumn modifier 链最外层加 `pointerInput(fingerTrace)` 拦截器：Initial pass 父先于子消费（Main pass 外层抢不过 LazyColumn 内层 scrollable，划词把手泵同款先例），FingerTraceGate 判定（单指累计位移 > `touchSlop×3` 锁定拦截连 up 一起消费防行尾误翻页；第二指锁定前落下全程放行；把手拖动中经 selectionDraggingLatest 快照放行让泵自己消费防滚——不作 pointerInput key 防拖动中重启打断手势）；`handleBodyTap` 点按分区与翻页模式开关解耦（指读开=分区恒生效，翻页主路径）。③**UI**——FontSizeSheet「指读模式」Switch（翻页模式行下，副文案「手指划线屏幕不动；点一下翻页，双指可滚动」）。**测试**：FingerTraceGateTest 8 例（首轮抓到测试自身断言写反的 bug：锁定后 shouldBlock(0f) 应为 true「仍拦截」）；**模拟器 E2E 五项全过（JingBianAVD《民法思维》第一章）**：指读开单指竖划 1100px 屏幕不动/点右 1/3 翻一屏（B 形态锚段首）/点左 1/3 翻回/点中间沉浸收起+唤出/关指读同款竖划恢复滚动两屏；**双指滚动 UNMEASURED**（模拟器 uiautomator 注入不了多点触控，逻辑由闸门单测锁定，留真机装机验收）。
 
 - 2026-11-29 **一章到底合并轮·模拟器装机实测（JingBianAVD《民法思维》第一章）**：六项全过——chips 新布局（一章到底/导图/朗读，旧三钮消失）/点「一章到底」进运行态（chip「粗读规划中」灰显+状态行「搭子正在通读本章，规划讲解单元…」不定进度条+停止）/停止后回可点态/断网中断态（红字「粗读中断：连接超时…已完成部分已保存，重新运行会自动续跑」+续跑/知道了）/长按菜单三项目（重读本章/重新生成讲解/打开总结包）/「导图」chip 一点直达总结包导图 Tab（tab 参数生效）。**实测抓到并修复两处**：①LongPressChip 显式 surface 底板在阅读主题包（纯黑）下是全局浅色底、暖白文字压浅底显灰——改 Color.Transparent 对齐 AssistChip flat 观感；②**AppNav READ composable 漏传 onOpenSummaryMindmap（默认空实现，点导图无反应）**——装机实测的价值实证，补 `Routes.summary(chapterId, tab="mindmap")` 接线。
 

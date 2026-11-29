@@ -349,6 +349,17 @@ class SettingsRepository(
         db.settingDao().upsert(SettingEntity(KEY_READ_VOLUME_KEY, if (on) "true" else "false"))
     }
 
+    // ---- 指读模式（2026-11-29，组合版）：开=单指划动拦截不滚屏（指头沿行划线），
+    // ---- 点按放行给翻页分区、双指划动放行给滚动。默认关（改变了基础滚动习惯，
+    // ---- 该关就关，与翻页模式的默认开不是一回事）----
+
+    fun readFingerTraceFlow(): Flow<Boolean> =
+        db.settingDao().watch(KEY_READ_FINGER_TRACE).map { it == "true" }
+
+    suspend fun saveReadFingerTrace(on: Boolean) {
+        db.settingDao().upsert(SettingEntity(KEY_READ_FINGER_TRACE, if (on) "true" else "false"))
+    }
+
     // ---- 阅读字体（实景体验轮第七波）："default"=系统字体；"lxgw"=霞鹜文楷 Lite
     // ---- （OFL-1.1 随包再分发，assets/OFL-LXGWWenKai-Lite.txt）。watch 供阅读页即时切换 ----
 
@@ -609,6 +620,8 @@ class SettingsRepository(
         const val KEY_READ_THEME = "read_theme"
         const val KEY_READ_THEME_DEFAULT = "follow"
         const val KEY_READ_VOLUME_KEY = "read_volume_key"
+        // 指读模式（2026-11-29 组合版）：单指划动拦截不滚屏、点按翻页、双指滚动
+        const val KEY_READ_FINGER_TRACE = "read_finger_trace"
         // 阅读字体（实景体验轮第七波）：default=系统 / lxgw=霞鹜文楷 Lite
         const val KEY_READ_FONT_FAMILY = "read_font_family"
         const val READ_FONT_DEFAULT = "default"

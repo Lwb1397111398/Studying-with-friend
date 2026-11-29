@@ -7,6 +7,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -65,6 +67,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -188,6 +191,9 @@ fun ReadScreen(
     val readingTheme = remember(readThemeId) { ReadingTheme.byId(readThemeId) }
     // 音量键翻页（第六波，借鉴 legado）：开=音量加/减翻上/下一页
     val volumeKey by app.settingsRepo.readVolumeKeyFlow().collectAsStateWithLifecycle(initialValue = false)
+    // 指读模式（2026-11-29 组合版）：开=单指划动拦截不滚屏（沿行划线随便划），
+    // 点按放行给翻页分区（无论翻页模式开关）、双指划动放行给滚动
+    val fingerTrace by app.settingsRepo.readFingerTraceFlow().collectAsStateWithLifecycle(initialValue = false)
     // 阅读字体（第七波）：default=系统 / lxgw=霞鹜文楷 Lite（res/font，OFL-1.1）
     val readFontFamilyId by app.settingsRepo.readFontFamilyFlow().collectAsStateWithLifecycle(initialValue = SettingsRepository.READ_FONT_DEFAULT)
     val readFontFamily = remember(readFontFamilyId) {
@@ -333,6 +339,9 @@ fun ReadScreen(
     // 划词扩选轮：拖把手时藏浮条（松手后随新锚点重现），selectionDragging 标记拖动中
     var selection by remember { mutableStateOf<TextSelection?>(null) }
     var selectionDragging by remember { mutableStateOf(false) }
+    // 指读拦截器读的快照：把手拖动中不拦，让把手事件泵自己消费防滚
+    // （rememberUpdatedState 每帧取最新，不能作 pointerInput key——拖动中重启会打断手势）
+    val selectionDraggingLatest by rememberUpdatedState(selectionDragging)
     var qaTarget by remember { mutableStateOf<QaTarget?>(null) }
     // 学习闭环轮：记一笔草稿（划词选中态快照，弹 Dialog 时浮条已关）与批注详情目标段
     var memoDraft by remember { mutableStateOf<TextSelection?>(null) }
@@ -669,7 +678,9 @@ fun ReadScreen(
                 }
             }
             fun handleBodyTap(pos: Offset) {
-                if (!pageMode) {
+                // 指读模式（2026-11-29）：点按分区恒生效（点一下翻页是指读的翻页主路径），
+                // 与翻页模式开关解耦；两者都关才是旧滚动模式的全屏切沉浸
+                if (!pageMode && !fingerTrace) {
                     chromeVisible = !chromeVisible
                     return
                 }
@@ -854,6 +865,37 @@ fun ReadScreen(
                     .fillMaxWidth()
                     .weight(1f)
                     .onSizeChanged { contentWidthPx = it.width }
+                    // 指读模式（2026-11-29 组合版）：单指划动一律消费（屏幕不动，划线随便划）；
+                    // 点按（累计位移未超阈值）放行给既有点按分区，双指手势放行给 LazyColumn
+                    // 滚动（判定收口 FingerTraceGate 纯函数，单测锁定）。必须走 Initial pass
+                    // 父先于子消费——Main pass 外层拦截抢不过 LazyColumn 内层 scrollable
+                    // （划词把手事件泵同款先例）；划词把手拖动中不拦（把手泵自己消费防滚）。
+                    // 拦截连 up 一起消费：内层 detectTapGestures 看到消费过的 up 不判 tap，
+                    // 划线停在行尾抬起不会误翻页
+                    .pointerInput(fingerTrace) {
+                        if (!fingerTrace) return@pointerInput
+                        val gate = FingerTraceGate(viewConfiguration.touchSlop * 3f)
+                        awaitEachGesture {
+                            gate.reset()
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            var lastPos = down.position
+                            var total = 0f
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.changes.count { it.pressed } >= 2) gate.noteSecondPointerDown()
+                                // 位移只按主指针（第一根落下的）累计，第二根手指的乱动不掺进来
+                                val main = event.changes.firstOrNull { it.id == down.id }
+                                if (main != null && main.pressed) {
+                                    total += (main.position - lastPos).getDistance()
+                                    lastPos = main.position
+                                }
+                                if (gate.shouldBlock(total) && !selectionDraggingLatest) {
+                                    event.changes.forEach { it.consume() }
+                                }
+                                if (event.changes.none { it.pressed }) break
+                            }
+                        }
+                    }
                     // 翻页模式：左右滑翻页（水平拖动累积，松手超 1/6 屏宽翻一屏）；
                     // 竖向滚动归 LazyColumn 自身，互不抢占
                     .pointerInput(pageMode) {
@@ -1196,6 +1238,8 @@ fun ReadScreen(
                 // 开关即存（Flow watch 即时生效，阅读方式切换不用等关弹层）
                 scope.launch { app.settingsRepo.saveReadPageMode(on) }
             },
+            fingerTrace = fingerTrace,
+            onFingerTraceChange = { on -> scope.launch { app.settingsRepo.saveReadFingerTrace(on) } },
             themeId = readThemeId,
             onThemeChange = { id -> scope.launch { app.settingsRepo.saveReadTheme(id) } },
             volumeKey = volumeKey,

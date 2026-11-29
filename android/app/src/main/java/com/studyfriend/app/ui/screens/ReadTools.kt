@@ -623,7 +623,8 @@ private fun TaskProgressRow(label: String, progress: Float, onStop: () -> Unit) 
  *  关弹层时由调用方统一存库；「恢复默认」= 18sp / 1.7 倍。
  *  体验优化轮：+翻页模式开关（点屏幕两侧/左右滑翻页，即时存库即时生效）。
  *  第六波：+阅读背景色卡（跟随书房/纸白/羊皮纸/护眼绿/墨玉/纯黑，即点即存即时生效）
- *  与音量键翻页开关（单手翻条文，借鉴 legado） */
+ *  与音量键翻页开关（单手翻条文，借鉴 legado）。
+ *  2026-11-29：+指读模式开关（单指划线不滚屏、点按翻页、双指滚动） */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FontSizeSheet(
@@ -631,6 +632,8 @@ internal fun FontSizeSheet(
     lineHeightMult: Float,
     pageMode: Boolean,
     onPageModeChange: (Boolean) -> Unit,
+    fingerTrace: Boolean,
+    onFingerTraceChange: (Boolean) -> Unit,
     themeId: String,
     onThemeChange: (String) -> Unit,
     volumeKey: Boolean,
@@ -722,6 +725,25 @@ internal fun FontSizeSheet(
                     )
                 }
                 Switch(checked = pageMode, onCheckedChange = onPageModeChange)
+            }
+
+            Spacer(Modifier.height(12.dp))
+            // 指读模式（2026-11-29 组合版）：单指划动拦截不滚屏（沿行划线指读），
+            // 点按翻页分区恒生效、双指划动放行滚动——翻页不用第二根手指
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("指读模式", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "手指划线屏幕不动；点一下翻页，双指可滚动",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = fingerTrace, onCheckedChange = onFingerTraceChange)
             }
 
             Spacer(Modifier.height(12.dp))
