@@ -90,6 +90,9 @@ internal fun QuickQaSheet(
     var thinkMs by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var lastQuestion by remember { mutableStateOf(defaultQuestion) }
+    // 重试要把校对模式带上：先猜请求失败后点重试，若只重发 lastQuestion 不带 myGuess，
+    // 校对请求会降级成普通提问（AI 直接讲解剧透，违背「只校对不剧透」）——E2E 实测抓到
+    var lastGuess by remember { mutableStateOf<String?>(null) }
     var noKey by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     // v7 问答历史弹层
@@ -107,6 +110,7 @@ internal fun QuickQaSheet(
     fun ask(question: String, myGuess: String? = null) {
         if (streaming != null) return
         lastQuestion = question
+        lastGuess = myGuess
         job = scope.launch {
             error = null
             noKey = false
@@ -347,7 +351,7 @@ internal fun QuickQaSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
-                            TextButton(onClick = { ask(lastQuestion) }) { Text("重试") }
+                            TextButton(onClick = { ask(lastQuestion, lastGuess) }) { Text("重试") }
                         }
                     }
                 }
