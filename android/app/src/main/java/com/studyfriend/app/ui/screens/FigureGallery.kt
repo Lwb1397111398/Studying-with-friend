@@ -8,6 +8,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
@@ -29,16 +30,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -209,6 +213,11 @@ internal fun calcInSampleSize(srcW: Int, srcH: Int, reqW: Int, reqH: Int): Int {
  * inSampleSize 解码刷帧。失败双态（r7-P2-7）：文件不在 →「图片已丢失」整块可点
  * 重试（仍失败维持提示）；解码 null →「图片已损坏」+ Log.w 记文件。LRU 命中免解码，
  * 读前 isRecycled 防竞态。圆角+1dp 描边+「图 N（p…）」角标。
+ *
+ * 点按归属（2026-11-29 老板拍板「点图不该放大而是翻页」）：翻页/指读模式下
+ * onBodyTap 非 null，点图=透传图内坐标给翻页分区（与 SelectableText 的 Text 本地
+ * 坐标同口径——图 Box 与正文同为水平 16dp 起、同宽）；滚动模式 null=点图开全屏
+ * 预览（旧行为）。长按任意模式都开全屏预览（预览入口不丢）。
  */
 @Composable
 internal fun FigureRow(
@@ -216,6 +225,7 @@ internal fun FigureRow(
     filesRoot: File,
     visionDonePages: Set<Int>,
     onOpenPreview: () -> Unit,
+    onBodyTap: ((Offset) -> Unit)? = null,
 ) {
     // r11-P2-2：vision 已替换页的锚定可能偏 1-2 段——logcat 直接定位错位图，替代逐页手工走查
     LaunchedEffect(f.id, visionDonePages) {
@@ -274,6 +284,11 @@ internal fun FigureRow(
         }
     }
 
+    // 点按归属经 rememberUpdatedState 每帧取最新（pointerInput(Unit) 不重启，
+    // pageMode/fingerTrace 切换后旧闭包也能拿到新值）；bitmap 同理（加载完成才响应点按）
+    val onBodyTapLatest by rememberUpdatedState(onBodyTap)
+    val onOpenPreviewLatest by rememberUpdatedState(onOpenPreview)
+    val bitmapReadyLatest by rememberUpdatedState(bitmap != null && bitmap?.isRecycled == false)
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -282,7 +297,21 @@ internal fun FigureRow(
             .clip(RoundedCornerShape(12.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
-            .clickable(enabled = bitmap != null, onClickLabel = "全屏查看示意图") { onOpenPreview() },
+            .pointerInput(Unit) {
+                // 短按：翻页/指读模式透传图内坐标翻页，滚动模式开全屏预览；
+                // 长按：任意模式开全屏预览。未加载/失败态不响应（失败态重试由
+                // 内部「图片已丢失」Box 的 clickable 消费，子优先，这里收不到 tap）
+                detectTapGestures(
+                    onTap = { pos ->
+                        val tap = onBodyTapLatest
+                        if (!bitmapReadyLatest) return@detectTapGestures
+                        if (tap != null) tap(pos) else onOpenPreviewLatest()
+                    },
+                    onLongPress = {
+                        if (bitmapReadyLatest) onOpenPreviewLatest()
+                    },
+                )
+            },
         contentAlignment = Alignment.Center,
     ) {
         val bmp = bitmap

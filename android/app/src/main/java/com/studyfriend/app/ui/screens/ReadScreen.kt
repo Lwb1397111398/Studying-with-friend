@@ -566,6 +566,12 @@ fun ReadScreen(
                 chapterAnalysisState = chapterAnalysisState,
                 hasCurrentSummary = hasCurrentSummary,
                 hasMindmap = hasMindmap,
+                fingerTrace = fingerTrace,
+                pageMode = pageMode,
+                volumeKey = volumeKey,
+                onToggleFingerTrace = { scope.launch { app.settingsRepo.saveReadFingerTrace(!fingerTrace) } },
+                onTogglePageMode = { scope.launch { app.settingsRepo.saveReadPageMode(!pageMode) } },
+                onToggleVolumeKey = { scope.launch { app.settingsRepo.saveReadVolumeKey(!volumeKey) } },
                 ttsActive = ttsState is TtsState.Speaking || ttsState is TtsState.Preparing || ttsState is TtsState.Paused,
                 ttsPaused = ttsState is TtsState.Paused,
                 ttsAvailable = ttsParagraphs.isNotEmpty(),
@@ -1006,6 +1012,13 @@ fun ReadScreen(
                             filesRoot = filesRoot,
                             visionDonePages = visionDonePages,
                             onOpenPreview = { previewFigure = row.f },
+                            // 点图归属（老板 2026-11-29：点图不该放大而是翻页）：翻页/指读
+                            // 模式点图=透传图内坐标走翻页分区（图 Box 与正文同为水平 16dp
+                            // 起、同宽，与 SelectableText 的 Text 本地坐标同口径，直接传）；
+                            // 滚动模式 null=点图开全屏预览（旧行为）。长按任意模式开预览
+                            onBodyTap = if (pageMode || fingerTrace) {
+                                { pos -> handleBodyTap(pos) }
+                            } else null,
                         )
                     }
                 }

@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,8 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -103,6 +100,13 @@ internal fun ChapterToolsRow(
     hasCurrentSummary: Boolean = false,
     /** 本章总结包已有导图（「导图」chip 显示条件） */
     hasMindmap: Boolean = false,
+    /** 常用开关 chips（2026-11-29 老板拍板「不进 Aa 弹层找」）：三个手势开关常驻显示 */
+    fingerTrace: Boolean = false,
+    pageMode: Boolean = false,
+    volumeKey: Boolean = false,
+    onToggleFingerTrace: () -> Unit = {},
+    onTogglePageMode: () -> Unit = {},
+    onToggleVolumeKey: () -> Unit = {},
     ttsActive: Boolean = false,
     /** 第九波：TTS 暂停中（chip 变「继续朗读」，点击恢复续播） */
     ttsPaused: Boolean = false,
@@ -165,7 +169,6 @@ internal fun ChapterToolsRow(
     // 描边用主题次级色弱化一档；跟随主题时 Color.Unspecified 回退 M3 现状
     val rt = LocalReadingTheme.current
     val chipText = rt?.text ?: Color.Unspecified
-    val chipColors = AssistChipDefaults.assistChipColors(labelColor = chipText)
     val chipBorder = rt?.let { BorderStroke(1.dp, it.secondary.copy(alpha = 0.55f)) }
 
     Column(Modifier.fillMaxWidth()) {
@@ -197,7 +200,7 @@ internal fun ChapterToolsRow(
                     else -> "一章到底"
                 }
                 val analysisEnabled = paragraphCount > 0 && !pureToc && !chapterBusy && !roughBusy && !noteBusy
-                LongPressChip(
+                ToolChip(
                     label = analysisLabel,
                     enabled = analysisEnabled,
                     chipText = chipText,
@@ -231,39 +234,63 @@ internal fun ChapterToolsRow(
             }
             // 本章导图直达（2026-11-29 老板拍板「空出来的位置放导图」）：总结包有导图才显示
             if (hasMindmap) {
-                AssistChip(
-                    onClick = onOpenMindmap,
-                    label = { Text("导图") },
-                    colors = chipColors,
-                    border = chipBorder,
-                )
+                ToolChip(label = "导图", chipText = chipText, chipBorder = chipBorder, onClick = onOpenMindmap)
             }
             // 要点卡开关：本章要点存在才显示
             if (hasGist) {
-                AssistChip(
+                ToolChip(
+                    label = if (gistExpanded) "收起要点" else "要点",
+                    chipText = chipText,
+                    chipBorder = chipBorder,
                     onClick = onToggleGist,
-                    label = { Text(if (gistExpanded) "收起要点" else "要点") },
-                    colors = chipColors,
-                    border = chipBorder,
                 )
             }
             // v7 正文听书：有可读段才显示；朗读中变「停止朗读」，暂停中变「继续朗读」（第九波）
             if (ttsAvailable) {
-                AssistChip(
-                    onClick = onToggleTts,
-                    label = {
-                        Text(
-                            when {
-                                ttsActive && ttsPaused -> "继续朗读"
-                                ttsActive -> "停止朗读"
-                                else -> "朗读"
-                            },
-                        )
+                ToolChip(
+                    label = when {
+                        ttsActive && ttsPaused -> "继续朗读"
+                        ttsActive -> "停止朗读"
+                        else -> "朗读"
                     },
-                    colors = chipColors,
-                    border = chipBorder,
+                    chipText = chipText,
+                    chipBorder = chipBorder,
+                    onClick = onToggleTts,
                 )
             }
+        }
+
+        // 常用开关行（2026-11-29 老板拍板「常用按钮全部显示在页面，不要点进 Aa 找」）：
+        // 三个手势开关与上行同款 ToolChip 形态（同 32dp 同字号），选中态主色描边+✓；
+        // 即点即存即生效，Aa 弹层保留同款开关与详细副文案（双入口同写一个 settings 键）
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ToolChip(
+                label = "指读",
+                selected = fingerTrace,
+                chipText = chipText,
+                chipBorder = chipBorder,
+                onClick = onToggleFingerTrace,
+            )
+            ToolChip(
+                label = "翻页",
+                selected = pageMode,
+                chipText = chipText,
+                chipBorder = chipBorder,
+                onClick = onTogglePageMode,
+            )
+            ToolChip(
+                label = "音量键",
+                selected = volumeKey,
+                chipText = chipText,
+                chipBorder = chipBorder,
+                onClick = onToggleVolumeKey,
+            )
         }
 
         // 状态行：只在有事发生时出现（P7 收纳核心）
@@ -548,19 +575,24 @@ private fun ToolStatusRow(content: @Composable () -> Unit) {
 }
 
 /**
- * 可长按 chip（2026-11-29 一章到底）：AssistChip 的 onClick 不支持 onLongClick，
- * Surface+combinedClickable 复刻 AssistChip 观感（32dp 高/小圆角/同款内边距），
- * 长按弹单步重做菜单。disabled 态文字 38% 透明 + 描边弱化，对齐 AssistChip 语义。
+ * 工具行统一 chip（2026-11-29 老板报「一章到底和朗读高度不齐」+「常用开关直接显示」）：
+ * Surface 自绘替代 M3 AssistChip——AssistChip 有 64dp 最小宽且高度规格与自绘链不完全
+ * 一致（中文 labelLarge 行高可撑破 heightIn(min) 造成各 chip 高低不一），统一改成固定
+ * 32dp 高、无最小宽：一章到底/导图/要点/朗读/指读/翻页/音量键全部同款同高。
+ * - onLongClick 非 null = 可长按（一章到底单步重做菜单）；
+ * - selected=true = 开关态（指读等）：主色描边+主色字+✓ 前缀，未选中走常规次级观感；
+ * - disabled 态文字 38% 透明 + 描边弱化，对齐 AssistChip 语义。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun LongPressChip(
+private fun ToolChip(
     label: String,
-    enabled: Boolean,
+    enabled: Boolean = true,
+    selected: Boolean = false,
     chipText: Color,
     chipBorder: BorderStroke?,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Surface(
         shape = MaterialTheme.shapes.small,
@@ -568,25 +600,38 @@ private fun LongPressChip(
         // 浅色底板，主题暖白文字压浅底对比不足（装机实录一章到底显灰）
         color = Color.Transparent,
         border = when {
+            selected -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
             chipBorder != null -> chipBorder
             else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         },
-        modifier = Modifier.combinedClickable(
-            enabled = enabled,
-            onClick = onClick,
-            onLongClick = onLongClick,
-        ),
+        modifier = if (onLongClick != null) {
+            Modifier.combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
+        } else {
+            Modifier.clickable(enabled = enabled, onClick = onClick)
+        },
     ) {
-        Box(
+        Row(
+            // 固定 32dp（=M3 ChipMinHeight）：中文 labelLarge 实测行高会超过 20sp，
+            // heightIn(min=32) 会被撑破成 33~34dp，与 AssistChip 顶对齐后底边错位
             Modifier
-                .heightIn(min = 32.dp)
-                .padding(horizontal = 16.dp, vertical = 5.dp),
-            contentAlignment = Alignment.Center,
+                .height(32.dp)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
+            if (selected) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(13.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
             Text(
                 label,
                 style = MaterialTheme.typography.labelLarge,
                 color = when {
+                    selected -> MaterialTheme.colorScheme.primary
                     !enabled -> chipText.copy(alpha = 0.38f)
                     chipText != Color.Unspecified -> chipText
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
