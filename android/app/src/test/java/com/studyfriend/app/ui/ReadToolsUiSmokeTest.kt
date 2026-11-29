@@ -109,4 +109,23 @@ class ReadToolsUiSmokeTest {
         compose.onNodeWithText("搭子正在准备讲解，先规划讲解单元…").assertExists("讲解规划态应显示阶段文案")
         compose.onNodeWithText("讲解规划中").assertExists("chip 应显示规划中而非 0/0")
     }
+
+    /**
+     * 工具行单行化（2026-11-29 老板诉求「指读/翻页/音量键不该独占第二行，篇幅留给书本」）：
+     * 功能 chips（一章到底）+ 手势开关（指读/翻页/音量键）+ 行内「Aa」字号同在一行。
+     * 断言只锁「都在同一棵语义树里」——高度合并由布局实现保证，见 ChapterToolsRow 注释。
+     */
+    @Test
+    fun singleRowToolbar_holdsActionTogglesAndAa() {
+        compose.setContent {
+            StudyFriendTheme {
+                row(RoughRunState.Idle, NoteRunState.Idle)
+            }
+        }
+        compose.onNodeWithText("一章到底").assertExists("功能 chip 应在行内")
+        compose.onNodeWithText("指读").assertExists("手势开关应与功能 chip 同一行")
+        compose.onNodeWithText("翻页").assertExists("手势开关应与功能 chip 同一行")
+        compose.onNodeWithText("音量键").assertExists("手势开关应与功能 chip 同一行")
+        compose.onNodeWithText("Aa").assertExists("行内字号入口")
+    }
 }

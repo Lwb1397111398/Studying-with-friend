@@ -572,6 +572,7 @@ fun ReadScreen(
                 onToggleFingerTrace = { scope.launch { app.settingsRepo.saveReadFingerTrace(!fingerTrace) } },
                 onTogglePageMode = { scope.launch { app.settingsRepo.saveReadPageMode(!pageMode) } },
                 onToggleVolumeKey = { scope.launch { app.settingsRepo.saveReadVolumeKey(!volumeKey) } },
+                onOpenFontSheet = { showFontSheet = true },
                 ttsActive = ttsState is TtsState.Speaking || ttsState is TtsState.Preparing || ttsState is TtsState.Paused,
                 ttsPaused = ttsState is TtsState.Paused,
                 ttsAvailable = ttsParagraphs.isNotEmpty(),

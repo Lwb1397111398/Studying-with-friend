@@ -514,3 +514,48 @@ class KitBookParserSplitAuthorTailTest {
         )
     }
 }
+
+// ---------- 章题破折号副标题归位（2026-11-29 《民法思维-王泽鉴2022》第五章实录） ----------
+
+class KitBookParserDashSubtitleTest {
+
+    /** 章头两行排版：「第五章 民法请求权基础体系」独占一块、「——案例研习」被切成下一块 */
+    private fun sampleTxt(): String {
+        val meta = "{\"kit\":1,\"title\":\"民法思维\",\"pages\":2,\"chapters\":[" +
+            "{\"t\":\"第一章 法律思维\",\"p\":1,\"lv\":1,\"r\":\"BODY\",\"a\":\"第一章 法律思维\"}," +
+            "{\"t\":\"第五章 民法请求权基础体系\",\"p\":2,\"lv\":1,\"r\":\"BODY\",\"a\":\"第五章 民法请求\"}" +
+            "],\"v\":\"bookocr-kit 1.2\"}"
+        return listOf(
+            "${KitBookParser.META_BEGIN}$meta${KitBookParser.META_END}",
+            "〔页1〕",
+            "第一章 法律思维",
+            "",
+            "第一节 法律人的能力",
+            "",
+            "〔页2〕",
+            "第五章 民法请求权基础体系",
+            "",
+            "——案例研习",
+            "",
+            "第一节 体系构成",
+            "",
+            "法律思维的核心在法之适用。",
+        ).joinToString("\n")
+    }
+
+    @Test
+    fun dashSubtitleMergedIntoChapterTitle() {
+        val raw = sampleTxt()
+        val meta = KitBookParser.extract(raw)!!
+        val chapters = KitBookParser.parse(KitBookParser.stripMeta(raw), meta)
+        val ch5 = chapters.first { it.title.startsWith("第五章") }
+        // 副标题并回章题，且不再作为正文段出现
+        assertEquals("第五章 民法请求权基础体系——案例研习", ch5.title)
+        assertEquals("第一节 体系构成", ch5.paras.first().text)
+        assertTrue(ch5.paras.none { it.text.startsWith("——") })
+        // 无副标题的章原样
+        val ch1 = chapters.first { it.title.startsWith("第一章") }
+        assertEquals("第一章 法律思维", ch1.title)
+        assertEquals("第一节 法律人的能力", ch1.paras.first().text)
+    }
+}

@@ -23,7 +23,7 @@ import androidx.room.RoomDatabase
         ReadingStatEntity::class,
         ReviewLogEntity::class,
     ],
-    version = 13,
+    version = 14,
     exportSchema = true,
 )
 abstract class StudyDatabase : RoomDatabase() {

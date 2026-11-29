@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -107,6 +108,8 @@ internal fun ChapterToolsRow(
     onToggleFingerTrace: () -> Unit = {},
     onTogglePageMode: () -> Unit = {},
     onToggleVolumeKey: () -> Unit = {},
+    /** 字号/主题弹层入口（顶栏「Aa」的行内快捷入口，2026-11-29 单行合并轮补） */
+    onOpenFontSheet: () -> Unit = {},
     ttsActive: Boolean = false,
     /** 第九波：TTS 暂停中（chip 变「继续朗读」，点击恢复续播） */
     ttsPaused: Boolean = false,
@@ -172,13 +175,17 @@ internal fun ChapterToolsRow(
     val chipBorder = rt?.let { BorderStroke(1.dp, it.secondary.copy(alpha = 0.55f)) }
 
     Column(Modifier.fillMaxWidth()) {
-        // 工具 chips 行：横向可滚（窄屏四个 chip 放得下，保险起见可滚）
+        // 工具行（2026-11-29 单行合并轮，老板诉求「指读/翻页/音量键不该独占第二行，篇幅要留给书本」）：
+        // 功能 chips（一章到底/导图/要点/朗读）+ 分隔线 + 手势开关（指读/翻页/音量键）+「Aa」字号，
+        // 全部同在一行、横向可滚——省掉整整一行高度（约 40dp）给正文；窄屏滚动时靠细分隔线
+        // 仍能看出「功能 / 开关」两组分界。
         Row(
             Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             // 一章到底 chip：未完成→点一下跑完三件套；三件齐→「总结包」直达；
             // 进行中显示阶段进度（规划态显示「规划中」不显示 0/0，装机实录「看不到进度」）；
@@ -258,18 +265,19 @@ internal fun ChapterToolsRow(
                     onClick = onToggleTts,
                 )
             }
-        }
 
-        // 常用开关行（2026-11-29 老板拍板「常用按钮全部显示在页面，不要点进 Aa 找」）：
-        // 三个手势开关与上行同款 ToolChip 形态（同 32dp 同字号），选中态主色描边+✓；
-        // 即点即存即生效，Aa 弹层保留同款开关与详细副文案（双入口同写一个 settings 键）
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+            // 分组分隔线：功能 chips 与手势开关之间的视觉分界（16dp 高细线，不占横向空间）
+            Box(
+                Modifier
+                    .padding(horizontal = 2.dp)
+                    .width(1.dp)
+                    .height(16.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant),
+            )
+
+            // 手势开关（2026-11-29 老板拍板「常用按钮全部显示在页面，不要点进 Aa 找」；
+            // 同日单行合并轮把它们从第二行并进本行）：即点即存即生效，Aa 弹层保留同款
+            // 开关与详细副文案（双入口同写一个 settings 键）
             ToolChip(
                 label = "指读",
                 selected = fingerTrace,
@@ -290,6 +298,13 @@ internal fun ChapterToolsRow(
                 chipText = chipText,
                 chipBorder = chipBorder,
                 onClick = onToggleVolumeKey,
+            )
+            // 字号入口（同日补：合并后行尾空出位置）：与顶栏「Aa」同入口，省一次抬手
+            ToolChip(
+                label = "Aa",
+                chipText = chipText,
+                chipBorder = chipBorder,
+                onClick = onOpenFontSheet,
             )
         }
 

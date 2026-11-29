@@ -2,6 +2,7 @@ package com.studyfriend.app.data.db
 
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.studyfriend.app.data.importer.ChapterSubtitle
 import com.studyfriend.app.data.importer.PhantomTocFilter
 
 // createSql 逐字段抄自 Room 生成的 schema 2.json（含 FK 子句/NOT NULL），漏抄会被迁移校验报红
@@ -292,7 +293,51 @@ val MIGRATION_12_13 = object : Migration(12, 13) {
     }
 }
 
+/**
+ * 章题破折号副标题归位（2026-11-29 老板装机实录《民法思维-王泽鉴2022》第五章）：
+ * 章头两行排版的副标题（「第五章 民法请求权基础体系」+「——案例研习」）在解析时被
+ * 切成两截——副标题落成本章第一段正文，章扉下孤零零挂一行破折号。
+ * 解析链路的修复（ChapterSubtitle.apply）只对重导的书生效，存量书在这里一次性自愈：
+ * 判据与解析同源（ChapterSubtitle.mergedTitle），命中则章题拼上副标题 + 删掉该段
+ * （只删第一段、只删 BODY 角色、章内段数 ≥2，见该文件注释）。
+ * 幂等：并过的章题以副标题收尾，判据直接返回 null，重复跑无副作用。
+ * 不新增列/表，schema 与 v13 一致（version 升号只为触发本迁移）。
+ */
+val MIGRATION_13_14 = object : Migration(13, 14) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        val chapterCur = db.query("SELECT id, title FROM chapters")
+        val chapters = buildList {
+            while (chapterCur.moveToNext()) add(chapterCur.getLong(0) to (chapterCur.getString(1) ?: ""))
+        }
+        chapterCur.close()
+        for ((chapterId, title) in chapters) {
+            val countCur = db.query(
+                "SELECT COUNT(*) FROM paragraphs WHERE chapterId = ?",
+                arrayOf(chapterId.toString()),
+            )
+            val total = if (countCur.moveToFirst()) countCur.getInt(0) else 0
+            countCur.close()
+            if (total < 2) continue
+            val firstCur = db.query(
+                "SELECT id, text FROM paragraphs WHERE chapterId = ? AND role = ? ORDER BY idx LIMIT 1",
+                arrayOf(chapterId.toString(), DbValues.ROLE_BODY),
+            )
+            var firstId = -1L
+            var firstText: String? = null
+            if (firstCur.moveToFirst()) {
+                firstId = firstCur.getLong(0)
+                firstText = firstCur.getString(1)
+            }
+            firstCur.close()
+            val merged = ChapterSubtitle.mergedTitle(title, firstText, total) ?: continue
+            db.execSQL("UPDATE chapters SET title = ? WHERE id = ?", arrayOf(merged, chapterId))
+            db.execSQL("DELETE FROM paragraphs WHERE id = ?", arrayOf(firstId))
+        }
+    }
+}
+
 val MIGRATIONS: Array<Migration> = arrayOf(
     MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
     MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
+    MIGRATION_13_14,
 )

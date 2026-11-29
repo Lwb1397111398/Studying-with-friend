@@ -217,7 +217,10 @@ object KitBookParser {
             }
             merged.add(ch.copy(title = title))
         }
-        return filterFrontMatter(merged)
+        // 章题破折号副标题归位（2026-11-29 老板实录：《民法思维》第五章章头两行
+        // 「第五章 民法请求权基础体系」+「——案例研习」，电脑侧章表只认前半，
+        // 副标题行在正文里孤零零成段）：并入章题并丢段，与 TXT/PDF 路同一判据
+        return ChapterSubtitle.apply(filterFrontMatter(merged))
     }
 
     /** 空章标题并入后章的连接符 */

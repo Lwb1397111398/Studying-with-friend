@@ -398,7 +398,10 @@ object BookParser {
                 merged[j] = merged[j].copy(paras = merged[j].paras + ch.paras)
             } else merged.add(ch)
         }
-        return merged.also(::assertNoMarkLeak)
+        // 章题破折号副标题归位（2026-11-29）：章头两行排版的副标题（「——案例研习」）
+        // 会被切块甩成本章第一段，这里并回章题并丢段——判据与存量书自愈迁移同源
+        // （ChapterSubtitle），M2 总览见「章题副标题」条
+        return ChapterSubtitle.apply(merged).also(::assertNoMarkLeak)
     }
 
     /**

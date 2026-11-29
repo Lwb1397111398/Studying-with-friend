@@ -4,6 +4,7 @@ import androidx.room.testing.MigrationTestHelper
 import androidx.test.platform.app.InstrumentationRegistry
 import com.studyfriend.app.data.db.MIGRATION_10_11
 import com.studyfriend.app.data.db.MIGRATION_11_12
+import com.studyfriend.app.data.db.MIGRATION_13_14
 import com.studyfriend.app.data.db.MIGRATION_8_9
 import com.studyfriend.app.data.db.MIGRATION_9_10
 import com.studyfriend.app.data.db.MIGRATIONS
@@ -545,5 +546,79 @@ fun migrate12To13_paraMemosKindColumnBackfilled() {
         }
     }
 }
+
+    /**
+     * 章题破折号副标题归位（2026-11-29 《民法思维-王泽鉴2022》第五章实录）：
+     * 「——案例研习」并回章题并删段；非破折号首段 / 含句读的台词行 / 只剩一段的章零误伤。
+     */
+    @Test
+    fun migrate13To14_dashSubtitleMergedIntoChapterTitle() {
+        val dbName = "migration-test-1314.db"
+        helper.createDatabase(dbName, 13).use { v13 ->
+            v13.execSQL(
+                "INSERT INTO books (title, author, sourceType, filePath, status, totalChapters, " +
+                    "overviewJson, createdAt, updatedAt) VALUES ('民法思维', '', 'TXT', '', 'READY', 4, NULL, 1, 1)",
+            )
+            fun chapter(id: Long, idx: Int, title: String) = v13.execSQL(
+                "INSERT INTO chapters (id, bookId, idx, title, readState, gist, keyTermsJson, level, parentOrder, calibrated) " +
+                    "VALUES ($id, 1, $idx, '$title', 'NOT_READ', NULL, NULL, 1, NULL, 0)",
+            )
+            fun para(chapterId: Long, idx: Int, text: String, role: String = "BODY") = v13.execSQL(
+                "INSERT INTO paragraphs (chapterId, idx, text, role, aiAction) VALUES ($chapterId, $idx, '$text', '$role', 'NONE')",
+            )
+            // ① 命中：章头两行被切成两截
+            chapter(10, 0, "第五章 民法请求权基础体系")
+            para(10, 0, "——案例研习")
+            para(10, 1, "第一节 体系构成")
+            para(10, 2, "法律思维的核心在法之适用。")
+            // ② 非破折号首段：不动
+            chapter(11, 1, "第一章 法律思维")
+            para(11, 0, "第一节 法律人的能力")
+            para(11, 1, "法律人须具备处理案例及论证的能力。")
+            // ③ 破折号台词行（含冒号句读）：不动
+            chapter(12, 2, "第二章 请求权基础")
+            para(12, 0, "——他说：这一条不能用。")
+            para(12, 1, "请求权基础系一方得向他方有所请求的法律规范。")
+            // ④ 只剩一段的章：不并（否则成空章）
+            chapter(13, 3, "第三章 案例事实")
+            para(13, 0, "——案例研习")
+        }
+        helper.runMigrationsAndValidate(dbName, 14, true, MIGRATION_13_14).use { v14 ->
+            v14.query("SELECT title FROM chapters WHERE id = 10").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals("第五章 民法请求权基础体系——案例研习", cur.getString(0))
+            }
+            v14.query("SELECT text FROM paragraphs WHERE chapterId = 10 ORDER BY idx").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals("第一节 体系构成", cur.getString(0))
+                assertEquals(2, cur.count)
+            }
+            v14.query("SELECT title FROM chapters WHERE id = 11").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals("第一章 法律思维", cur.getString(0))
+            }
+            v14.query("SELECT COUNT(*) FROM paragraphs WHERE chapterId = 11").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals(2, cur.getInt(0))
+            }
+            v14.query("SELECT title FROM chapters WHERE id = 12").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals("第二章 请求权基础", cur.getString(0))
+            }
+            v14.query("SELECT COUNT(*) FROM paragraphs WHERE chapterId = 12").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals(2, cur.getInt(0))
+            }
+            v14.query("SELECT title FROM chapters WHERE id = 13").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals("第三章 案例事实", cur.getString(0))
+            }
+            v14.query("SELECT COUNT(*) FROM paragraphs WHERE chapterId = 13").use { cur ->
+                assertTrue(cur.moveToFirst())
+                assertEquals(1, cur.getInt(0))
+            }
+        }
+    }
 }
+
 
