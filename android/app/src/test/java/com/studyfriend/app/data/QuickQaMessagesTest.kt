@@ -70,6 +70,40 @@ class QuickQaMessagesTest {
         assertTrue(msg.contains("\"question\":\"问\""))
     }
 
+    // ---- 提取轮「先猜再看」：my_guess 字段驱动 quick_qa 校对模式 ----
+
+    @Test
+    fun guessMode_carriesMyGuessField() {
+        val msgs = QuickQa.messages("SYS", ctx(), emptyList(), QuickQa.ASK_GUESS_CHECK, myGuess = "大概是善意取得吧")
+        assertEquals(2, msgs.size)
+        assertTrue(msgs[1].content.contains("\"my_guess\":\"大概是善意取得吧\""))
+        assertTrue(msgs[1].content.contains(QuickQa.ASK_GUESS_CHECK))
+    }
+
+    @Test
+    fun guessMode_blankGuessOmitsField() {
+        // 空白猜测不发 my_guess 字段（不会误触校对模式）
+        val msgs = QuickQa.messages("SYS", ctx(), emptyList(), "问", myGuess = "   ")
+        assertFalse(msgs[1].content.contains("my_guess"))
+    }
+
+    @Test
+    fun guessMode_followUpDropsField() {
+        // 校对完成后的追问轮不带 my_guess：回到普通问答，不重复校对
+        val history = listOf(QuickQa.Turn(QuickQa.ASK_GUESS_CHECK, "猜得基本对"))
+        val msgs = QuickQa.messages("SYS", ctx(), history, "那适用边界是什么？", myGuess = null)
+        assertEquals(4, msgs.size)
+        assertFalse(msgs[1].content.contains("my_guess"))
+        assertEquals("那适用边界是什么？", msgs[3].content)
+    }
+
+    @Test
+    fun guessMode_longGuessTruncated() {
+        val msgs = QuickQa.messages("SYS", ctx(), emptyList(), QuickQa.ASK_GUESS_CHECK, myGuess = "猜".repeat(600))
+        assertTrue(msgs[1].content.contains("\"my_guess\":\"" + "猜".repeat(500)))
+        assertFalse(msgs[1].content.contains("猜".repeat(501)))
+    }
+
     /** 从首轮带上下文的 user JSON 里取出 question 字段值 */
     private fun extractQuestion(content: String): String {
         val key = "\"question\":\""

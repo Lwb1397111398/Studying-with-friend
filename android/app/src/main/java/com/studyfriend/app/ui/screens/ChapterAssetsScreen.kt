@@ -62,6 +62,7 @@ import com.studyfriend.app.data.study.QuizCodec
 import com.studyfriend.app.data.study.QuizJudgeResult
 import com.studyfriend.app.data.study.QuizJudge
 import com.studyfriend.app.data.study.QuizQuestion
+import com.studyfriend.app.data.study.RecallJudge
 import com.studyfriend.app.data.study.SummaryRunState
 import com.studyfriend.app.data.study.buildExportMd
 import com.studyfriend.app.data.study.decodeCheckQuestions
@@ -311,7 +312,7 @@ private fun AssetTabs(
     onParaRef: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val titles = listOf("总结", "导图", "记忆", "自测")
+    val titles = listOf("总结", "导图", "记忆", "自测", "复述")
     Column(modifier = modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = tab) {
             titles.forEachIndexed { i, t ->
@@ -329,7 +330,11 @@ private fun AssetTabs(
             2 -> MemoryPane(asset, onParaRef)
 
             // 资产版本换代后题卡状态（展开/输入框）必须重建：rememberSaveable 键不含版本，用 key 隔离
-            3 -> key(asset.createdAt) { QuizPane(asset, chapterId, onOpenSettings) }        }
+            3 -> key(asset.createdAt) { QuizPane(asset, chapterId, onOpenSettings) }
+
+            // 合书复述（提取轮）：复述输入与资产版本同生命周期，重生成后清空重写
+            4 -> key(asset.createdAt) { RecallPane(asset, onOpenSettings) }
+        }
     }
 }
 
@@ -394,6 +399,131 @@ private fun QuizPane(asset: ChapterAssetEntity, chapterId: Long, onOpenSettings:
                         )
                     }
                 })
+            }
+        }
+    }
+}
+
+/**
+ * 合书复述 Tab（提取轮，来自读书方法调研）：合上书凭记忆写三句——主张/支撑/存疑，
+ * 写完让搭子对照章末总结判卷（说到的主干/漏掉的主干/一句建议）。低摩擦引导不强制：
+ * 判卷是手动按钮；复述文本 rememberSaveable 暂存不落库（进程内不丢，重生成后清空重写）。
+ */
+@Composable
+private fun RecallPane(asset: ChapterAssetEntity, onOpenSettings: () -> Unit, modifier: Modifier = Modifier) {
+    val app = LocalContext.current.applicationContext as StudyApp
+    val scope = rememberCoroutineScope()
+    var claim by rememberSaveable { mutableStateOf("") }
+    var support by rememberSaveable { mutableStateOf("") }
+    var belief by rememberSaveable { mutableStateOf("") }
+    var judging by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<QuizJudgeResult?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var keyIssue by remember { mutableStateOf(false) }
+
+    fun runJudge() {
+        judging = true
+        error = null
+        keyIssue = false
+        scope.launch {
+            try {
+                result = RecallJudge.judge(
+                    app.settingsRepo, app, asset.summaryMd,
+                    RecallJudge.buildRecall(claim, support, belief),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MissingKeyException) {
+                keyIssue = true
+                error = e.message
+            } catch (e: Exception) {
+                error = e.message ?: "判卷失败，请重试"
+            } finally {
+                judging = false
+            }
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                "先合上书——别翻总结和原文，凭记忆写三句话。写不出来、卡住的地方，就是没读进去的地方。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+        OutlinedTextField(
+            value = claim,
+            onValueChange = { claim = it },
+            label = { Text("这一章主张什么？") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        OutlinedTextField(
+            value = support,
+            onValueChange = { support = it },
+            label = { Text("靠什么支撑？") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        OutlinedTextField(
+            value = belief,
+            onValueChange = { belief = it },
+            label = { Text("我信不信？哪里存疑？") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        Button(
+            onClick = { runJudge() },
+            enabled = !judging && (claim.isNotBlank() || support.isNotBlank() || belief.isNotBlank()),
+            modifier = Modifier.align(Alignment.End),
+        ) {
+            Text(if (judging) "搭子正在对照判卷…" else "让搭子对照判卷")
+        }
+        if (result != null) {
+            val r = result!!
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (r.covered.isNotEmpty()) {
+                        Text("说到的主干：", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        r.covered.forEach { Text("✓ $it", style = MaterialTheme.typography.bodySmall) }
+                    }
+                    if (r.missing.isNotEmpty()) {
+                        Text("漏掉或说错的主干：", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                        r.missing.forEach { Text("✗ $it", style = MaterialTheme.typography.bodySmall) }
+                    }
+                    if (r.advice.isNotBlank()) {
+                        Text("建议：${r.advice}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        if (error != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    error ?: "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                )
+                if (keyIssue) {
+                    TextButton(onClick = onOpenSettings) { Text("去设置") }
+                }
             }
         }
     }

@@ -669,13 +669,16 @@ private fun ThemeSwatch(
 /**
  * 划词浮条（P7 + 划词扩选轮 + 学习闭环轮）：定位在选中文字上方，问含义问的就是当前高亮的整块；
  * 「扩句/扩段」一键改选区（拖拽把手之外的快捷路径），「记一笔」把选中原文带进批注草稿，复制取当前高亮；
- * 「朗读」从选中文字所在段落开始听书（起点朗读轮，2026-11-28）。
+ * 「朗读」从选中文字所在段落开始听书（起点朗读轮，2026-11-28）；
+ * 「先猜」打开先猜再看的校对问答（提取轮，2026-11-29）。
+ * 两行布局（提取轮 8 个按钮）：一行放不下 8 枚按钮，手机（360dp 屏）右端会溢出被裁。
  */
 @Composable
 internal fun SelectionFloatBar(
     anchor: IntOffset,
     boxOrigin: IntOffset,
     onMeaning: () -> Unit,
+    onGuess: () -> Unit,
     onExpandSentence: () -> Unit,
     onExpandPara: () -> Unit,
     onMemo: () -> Unit,
@@ -686,7 +689,7 @@ internal fun SelectionFloatBar(
     val density = LocalDensity.current
     val screenWpx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }.toInt()
     val barWpx = with(density) { 356.dp.toPx() }.toInt()
-    val barHpx = with(density) { 52.dp.toPx() }.toInt()
+    val barHpx = with(density) { 104.dp.toPx() }.toInt()
     val gap = with(density) { 8.dp.toPx() }.toInt()
     // 水平方向留 16dp 屏幕安全边距（实景体验轮 2026-11-21：此前钳 0~屏宽，选中屏幕左端的
     // 文字时浮条「问含义」按钮顶死屏幕边，窄屏/全面屏手势区观感差）
@@ -711,48 +714,58 @@ internal fun SelectionFloatBar(
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-            Row(
-                Modifier.padding(horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // 两行：行1 问答与批注高频入口（问含义/先猜/记一笔/朗读），行2 选区调整与低频操作
+            Column(
+                Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
             ) {
-                TextButton(
-                    onClick = onMeaning,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("问含义", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onMeaning,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("问含义", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onGuess,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("先猜", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onMemo,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("记一笔", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onSpeakFrom,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("朗读", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
                 }
-                TextButton(
-                    onClick = onExpandSentence,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("扩句", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                }
-                TextButton(
-                    onClick = onExpandPara,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("扩段", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                }
-                TextButton(
-                    onClick = onMemo,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("记一笔", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                }
-                TextButton(
-                    onClick = onSpeakFrom,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("朗读", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                }
-                TextButton(
-                    onClick = onCopy,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Text("复制", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Filled.Close, contentDescription = "取消划词")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onExpandSentence,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("扩句", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onExpandPara,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("扩段", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onCopy,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("复制", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, contentDescription = "取消划词")
+                    }
                 }
             }
         }

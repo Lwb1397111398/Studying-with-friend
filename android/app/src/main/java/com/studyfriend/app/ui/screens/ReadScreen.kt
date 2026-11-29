@@ -110,8 +110,8 @@ import kotlinx.coroutines.launch
 /** 长按划词选中态：段 id + 字符区间（闭）+ 浮条锚点（window 坐标） */
 internal data class TextSelection(val paraId: Long, val range: IntRange, val anchor: IntOffset)
 
-/** 打开随手问弹层的输入：问答上下文 + 首问 */
-internal data class QaTarget(val ctx: QuickQa.Ctx, val defaultQuestion: String)
+/** 打开随手问弹层的输入：问答上下文 + 首问；guessMode=true 打开「先猜再看」弹层（不自动发问，先校对猜测） */
+internal data class QaTarget(val ctx: QuickQa.Ctx, val defaultQuestion: String, val guessMode: Boolean = false)
 
 /**
  * 跳转回位（实景体验轮第八波）：抽屉跳章/书签/批注跨章跳转前记下原位置，
@@ -1111,6 +1111,20 @@ fun ReadScreen(
                             qaTarget = target
                             selection = null
                         },
+                        onGuess = {
+                            // 「先猜再看」（提取轮）：打开不自动发问的校对弹层——先写猜测再问，
+                            // AI 只指错不剧透（读书方法调研改动一：讲解人降级成校对员）
+                            val target = buildQaTarget(
+                                chapter = chapter,
+                                paragraphs = paragraphs,
+                                para = selPara,
+                                selectionText = selPara.text.substring(sel.range.first, sel.range.last + 1),
+                                question = QuickQa.ASK_GUESS_CHECK,
+                                guessMode = true,
+                            )
+                            qaTarget = target
+                            selection = null
+                        },
                         onExpandSentence = {
                             val expanded = SelectionBounds.expandToSentence(selPara.text, sel.range.first, sel.range.last)
                             selection = sel.copy(range = expanded)
@@ -1191,6 +1205,7 @@ fun ReadScreen(
             defaultQuestion = target.defaultQuestion,
             onDismiss = { qaTarget = null },
             onOpenSettings = onOpenSettings,
+            guessMode = target.guessMode,
         )
     }
 
@@ -1269,6 +1284,7 @@ internal fun buildQaTarget(
     para: ParagraphEntity,
     selectionText: String,
     question: String,
+    guessMode: Boolean = false,
 ): QaTarget = QaTarget(
     ctx = QuickQa.Ctx(
         chapterTitle = chapter?.title.orEmpty(),
@@ -1281,6 +1297,7 @@ internal fun buildQaTarget(
         chapterId = chapter?.id ?: -1L,
     ),
     defaultQuestion = question,
+    guessMode = guessMode,
 )
 
 /** 阅读入账结转数学（批A）：(历史零头 + 本次时长) → (入账分钟数, 新零头)。floor 取整不透支 */

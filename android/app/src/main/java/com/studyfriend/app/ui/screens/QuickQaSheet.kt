@@ -63,6 +63,8 @@ private const val QA_HISTORY_KEEP = 50
  * 随手问底部问答卡（P7）：打开即按默认问题自动发问（词/句/段粒度由浮条决定），
  * 流式回答（打字机效果），下方输入框可追问（多轮，历史裁最近 10 轮）。
  * 不走 AiGate 全局互斥（单请求轻量）；无 Key 时引导去设置。
+ * guessMode（提取轮「先猜再看」）：打开不自动发问，先让用户写下猜测，AI 只校对
+ * 不剧透（my_guess 字段触发 quick_qa 校对模式）；校对后追问回到普通问答。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,6 +73,7 @@ internal fun QuickQaSheet(
     defaultQuestion: String,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit,
+    guessMode: Boolean = false,
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
     val scope = rememberCoroutineScope()
@@ -101,7 +104,7 @@ internal fun QuickQaSheet(
     }
     val listState = rememberLazyListState()
 
-    fun ask(question: String) {
+    fun ask(question: String, myGuess: String? = null) {
         if (streaming != null) return
         lastQuestion = question
         job = scope.launch {
@@ -142,7 +145,7 @@ internal fun QuickQaSheet(
                         maxTokens = 4000,
                         source = "随手问",
                         reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
-                        messages = QuickQa.messages(systemPrompt, ctx, history, question),
+                        messages = QuickQa.messages(systemPrompt, ctx, history, question, myGuess),
                         onThink = { t ->
                             if (thinkBuf.isEmpty()) thinkStartMs = System.currentTimeMillis()
                             thinkBuf.append(t)
@@ -196,8 +199,9 @@ internal fun QuickQaSheet(
         }
     }
 
-    // 打开即自动发默认问题（老板诉求：选中直接问，不用再打字）
-    LaunchedEffect(Unit) { ask(defaultQuestion) }
+    // 打开即自动发默认问题（老板诉求：选中直接问，不用再打字）；「先猜再看」模式不抢跑——
+    // 先让用户写猜测，AI 只校对不剧透（报告改动一：AI 从讲解人降级成校对员）
+    LaunchedEffect(Unit) { if (!guessMode) ask(defaultQuestion) }
     // 新回答/流式增长/思考增长时滚到底（index 越界由列表自行 clamp；用当前条目数更稳）
     LaunchedEffect(history.size, streaming?.length, thinking?.length, error, noKey) {
         if (history.isNotEmpty() || streaming != null || thinking != null || error != null || noKey) {
@@ -241,6 +245,16 @@ internal fun QuickQaSheet(
                 }
             }
             Spacer(Modifier.height(8.dp))
+
+            // 「先猜再看」模式提示（校对完成 history 非空后消失，回到普通问答观感）
+            if (guessMode && history.isEmpty()) {
+                Text(
+                    "先猜再看：写下你的猜测（哪怕写错），搭子只校对、不剧透答案。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(4.dp))
+            }
 
             // 问答流
             LazyColumn(
@@ -352,13 +366,14 @@ internal fun QuickQaSheet(
             }
             Spacer(Modifier.height(8.dp))
 
-            // 追问输入行
+            // 追问输入行（guessMode 未校对时 placeholder/按钮文案切换；发送即校对猜测）
+            val guessing = guessMode && history.isEmpty()
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("继续问…") },
+                    placeholder = { Text(if (guessing) "写下你的猜测…" else "继续问…") },
                     maxLines = 3,
                     shape = RoundedCornerShape(20.dp),
                 )
@@ -367,11 +382,11 @@ internal fun QuickQaSheet(
                         val q = input.trim()
                         if (q.isNotEmpty()) {
                             input = ""
-                            ask(q)
+                            if (guessing) ask(QuickQa.ASK_GUESS_CHECK, myGuess = q) else ask(q)
                         }
                     },
                     enabled = streaming == null && input.isNotBlank(),
-                ) { Text("发送") }
+                ) { Text(if (guessing) "让搭子校对" else "发送") }
             }
             Spacer(Modifier.height(8.dp))
         }

@@ -38,10 +38,13 @@ object QuickQa {
     /** 浮条「问整段」：selection 换成整段文本后用这个问题 */
     const val ASK_PARA = "这一段是什么意思？"
 
+    /** 「先猜再看」校对请求的固定问题（猜测文本走 my_guess 字段，问题本身只是触发语） */
+    const val ASK_GUESS_CHECK = "请校对我的猜测"
+
     private val json = Json
 
-    /** user 消息 JSON：字段与 assets/prompts/quick_qa.txt 一一对应 */
-    fun userMessage(ctx: Ctx, question: String): String = buildJsonObject {
+    /** user 消息 JSON：字段与 assets/prompts/quick_qa.txt 一一对应（myGuess 非空时带 my_guess 触发校对模式） */
+    fun userMessage(ctx: Ctx, question: String, myGuess: String? = null): String = buildJsonObject {
         put("chapter", ctx.chapterTitle)
         put("gist", ctx.gist.orEmpty().take(300))
         put("selection", ctx.selection.take(500))
@@ -49,22 +52,25 @@ object QuickQa {
         put("prev", ctx.prev.orEmpty().take(400))
         put("next", ctx.next.orEmpty().take(400))
         put("question", question)
+        myGuess?.trim()?.takeIf { it.isNotEmpty() }?.let { put("my_guess", it.take(500)) }
     }.toString()
 
     /**
      * 完整消息列表：system + 首轮带全上下文 + 历史轮（只追加问答正文，上下文不重复发）
      * + 本轮问题（追问只发问题本身）。历史取最近 10 轮，防长会话 token 膨胀。
+     * myGuess 仅首轮校对请求使用（非空时首轮 user 消息带 my_guess；追问轮不带，回到普通问答）。
      */
     fun messages(
         systemPrompt: String,
         ctx: Ctx,
         history: List<Turn>,
         question: String,
+        myGuess: String? = null,
     ): List<AiMessage> {
         val msgs = mutableListOf(AiMessage("system", systemPrompt))
         val recent = history.takeLast(10)
         if (recent.isEmpty()) {
-            msgs += AiMessage("user", userMessage(ctx, question))
+            msgs += AiMessage("user", userMessage(ctx, question, myGuess))
             return msgs
         }
         recent.forEachIndexed { i, turn ->
