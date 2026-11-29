@@ -99,81 +99,23 @@ class BookAnalysisRunner(
         for (ti in plan.targets) {
             currentCoroutineContext().ensureActive()
             val chapter = chapters[ti]
-            fun progress(phase: String, subDone: Int, subTotal: Int) {
+            // 逐章三件套走共享实现（ChapterAnalysisRunner 同源，2026-11-29 一章到底）：
+            // 粗读/总结 PlannerException 已在共享函数内吞掉记 skipNotes（空讲解单元零调用、
+            // 总结缓存判定），中断消息透出即整书中断
+            val outcome = runChapterSteps(
+                roughPlanner, notePlanner, summaryPlanner, db, chapter.id,
+            ) { phase, d, t, _ ->
                 setState(
                     BookAnalysisState.Running(
-                        bookId, doneChapters, plan.targetCount, chapter.title, phase, subDone, subTotal,
+                        bookId, doneChapters, plan.targetCount, chapter.title, phase, d, t,
                     ),
                 )
             }
-            // 粗读：无正文内容的漏网假章抛 PlannerException → 跳过继续，不整书中断
-            try {
-                progress("粗读", 0, 0)
-                val outcome = roughPlanner.run(chapter.id) { d, t, _ -> progress("粗读", d, t) }
-                if (outcome.interruptedAtBlock != null) {
-                    return BookAnalysisState.Interrupted(
-                        bookId,
-                        "分析到「${chapter.title}」粗读中断：${outcome.interruptedReason ?: "未知原因"}。" +
-                            "已完成 $doneChapters 章已保存，稍后重新一键分析会自动续跑",
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: MissingKeyException) {
-                throw e // launchTask 统一映射 Failed(keyIssue=true)，UI 引导去设置
-            } catch (e: PlannerException) {
-                doneChapters++
-                continue
-            } catch (e: Exception) {
+            if (outcome.interruptedMessage != null) {
                 return BookAnalysisState.Interrupted(
                     bookId,
-                    "分析到「${chapter.title}」粗读时出错：${e.message ?: "未知错误"}。已完成部分已保存",
+                    "分析到「${chapter.title}」${outcome.interruptedMessage}",
                 )
-            }
-            // 讲解：无讲解单元（全 SKIP/全 NONE）时 NotePlanner 直接成功零调用
-            try {
-                progress("讲解", 0, 0)
-                val noteOutcome = notePlanner.run(chapter.id) { d, t -> progress("讲解", d, t) }
-                if (noteOutcome.interruptedAtUnit != null) {
-                    return BookAnalysisState.Interrupted(
-                        bookId,
-                        "分析到「${chapter.title}」讲解中断：${noteOutcome.interruptedReason ?: "未知原因"}。" +
-                            "已完成部分已保存，稍后重新一键分析会自动续跑",
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: MissingKeyException) {
-                throw e
-            } catch (e: Exception) {
-                return BookAnalysisState.Interrupted(
-                    bookId,
-                    "分析到「${chapter.title}」讲解时出错：${e.message ?: "未知错误"}。已完成部分已保存",
-                )
-            }
-            // 总结（老板诉求「一次弄完」2026-11-28）：已有当前版本总结的章零调用跳过
-            // （续跑/重跑不重烧）；内容性问题（无标注/无正文）跳章继续，网络等意外中断整书
-            progress("总结", 0, 0)
-            val asset = db.chapterAssetDao().byChapter(chapter.id)
-            val hasCurrentSummary = asset != null &&
-                SummaryPlanner.isCurrentSummary(asset.promptVersion) &&
-                asset.summaryMd.isNotBlank()
-            if (!hasCurrentSummary) {
-                try {
-                    summaryPlanner.run(chapter.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: MissingKeyException) {
-                    throw e // launchTask 统一映射 Failed(keyIssue=true)，UI 引导去设置
-                } catch (e: PlannerException) {
-                    // 该章总结跳过（粗读零标注的空转章等），不整书中断
-                } catch (e: Exception) {
-                    return BookAnalysisState.Interrupted(
-                        bookId,
-                        "分析到「${chapter.title}」总结时出错：${e.message ?: "未知错误"}。" +
-                            "已完成部分已保存，稍后重新一键分析会自动续跑",
-                    )
-                }
             }
             doneChapters++
         }

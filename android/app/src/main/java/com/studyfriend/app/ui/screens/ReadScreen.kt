@@ -94,6 +94,7 @@ import com.studyfriend.app.data.study.NotePlanner
 import com.studyfriend.app.data.study.NoteRunState
 import com.studyfriend.app.data.study.ParaIdsCodec
 import com.studyfriend.app.data.study.QuickQa
+import com.studyfriend.app.data.study.SummaryPlanner
 import com.studyfriend.app.data.study.enumerateUnits
 import com.studyfriend.app.data.tts.AndroidTtsEngine
 import com.studyfriend.app.data.tts.EdgeTtsEngine
@@ -143,6 +144,8 @@ fun ReadScreen(
     onBack: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onOpenSummary: () -> Unit = {},
+    /** 一章到底轮（2026-11-29）：直达总结包导图 Tab（本章导图 chip） */
+    onOpenSummaryMindmap: () -> Unit = {},
     /** 跳章（v7 第二参 paraId：书签/搜索定位段锚，-1=章头；第九波起 -1 语义=**从头读**，
      *  不再恢复该章旧位置——箭头/章尾卡/抽屉跳章都该看章头，位置恢复只留给「点书直达」） */
     onOpenChapter: (Long, Long) -> Unit = { _, _ -> },
@@ -166,6 +169,13 @@ fun ReadScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val noteState by app.noteRunner.state.collectAsStateWithLifecycle()
     val gateLabel by app.aiGate.label.collectAsStateWithLifecycle()
+    // 一章到底（2026-11-29）：单章「粗读→讲解→总结」Runner 状态
+    val chapterAnalysisState by app.chapterAnalysisRunner.state.collectAsStateWithLifecycle()
+    // 本章总结包资产（一章到底完成态判定 hasCurrentSummary + 导图 chip 显示条件）
+    val chapterAsset by app.database.chapterAssetDao().byChapterFlow(chapterId)
+        .collectAsStateWithLifecycle(initialValue = null)
+    val hasCurrentSummary = remember(chapterAsset) { SummaryPlanner.hasCurrentSummary(chapterAsset) }
+    val hasMindmap = !chapterAsset?.mindmapTree.isNullOrBlank() || !chapterAsset?.mindmapJson.isNullOrBlank()
 
     // P7 阅读字号 + 功能补齐轮行距（settings 记忆）；字号弹层拖动实时预览、关闭存库
     var readFontSize by remember { mutableIntStateOf(SettingsRepository.DEFAULT_READ_FONT_SIZE) }
@@ -544,6 +554,9 @@ fun ReadScreen(
                 gateLabel = gateLabel,
                 noteUnitCount = units.size,
                 noteValidCount = noteValidCount,
+                chapterAnalysisState = chapterAnalysisState,
+                hasCurrentSummary = hasCurrentSummary,
+                hasMindmap = hasMindmap,
                 ttsActive = ttsState is TtsState.Speaking || ttsState is TtsState.Preparing || ttsState is TtsState.Paused,
                 ttsPaused = ttsState is TtsState.Paused,
                 ttsAvailable = ttsParagraphs.isNotEmpty(),
@@ -561,6 +574,10 @@ fun ReadScreen(
                 },
                 onOpenSettings = onOpenSettings,
                 onOpenSummary = onOpenSummary,
+                onChapterStart = { app.chapterAnalysisRunner.start(chapterId) },
+                onChapterStop = { app.chapterAnalysisRunner.stop() },
+                onChapterClear = { app.chapterAnalysisRunner.clearResult() },
+                onOpenMindmap = onOpenSummaryMindmap,
             )
             }
 

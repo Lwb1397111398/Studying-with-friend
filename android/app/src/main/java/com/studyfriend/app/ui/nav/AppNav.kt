@@ -57,7 +57,8 @@ object Routes {
     // paraId 为可选参数（功能补齐轮全书搜索）：点搜索结果直接滚到命中段，优先级高于 highlight
     // fresh 为可选参数（第九波切章落章头）：true=箭头/章尾卡/抽屉跳章，落章头不恢复旧位置
     const val READ = "read/{chapterId}?highlight={highlight}&paraId={paraId}&fresh={fresh}"
-    const val SUMMARY = "summary/{chapterId}"
+    // tab 为可选参数（2026-11-29 一章到底轮）：阅读页「导图」chip 直达总结包导图 Tab
+    const val SUMMARY = "summary/{chapterId}?tab={tab}"
     const val OVERVIEW = "overview/{bookId}"
     // v7 全书搜索页：bookId 限定搜索范围
     const val SEARCH = "search/{bookId}"
@@ -71,7 +72,8 @@ object Routes {
         }
         return if (params.isEmpty()) "read/$chapterId" else "read/$chapterId?${params.joinToString("&")}"
     }
-    fun summary(chapterId: Long) = "summary/$chapterId"
+    fun summary(chapterId: Long, tab: String? = null) =
+        if (tab == null) "summary/$chapterId" else "summary/$chapterId?tab=$tab"
     fun overview(bookId: Long) = "overview/$bookId"
     fun search(bookId: Long) = "search/$bookId"
 }
@@ -237,6 +239,8 @@ fun AppNav() {
                     onBack = { navController.popBackStack() },
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                     onOpenSummary = { navController.navigate(Routes.summary(chapterId)) },
+                    // 一章到底轮（2026-11-29）：导图 chip 直达总结包导图页签
+                    onOpenSummaryMindmap = { navController.navigate(Routes.summary(chapterId, tab = "mindmap")) },
                     onOpenChapter = { target, pid ->
                         // paraId=-1 = 箭头/章尾卡/抽屉跳章：fresh 落章头；带段锚（书签/批注）照旧定位
                         navController.navigate(Routes.read(target, paraId = pid, fresh = pid < 0))
@@ -258,11 +262,19 @@ fun AppNav() {
             }
             composable(
                 Routes.SUMMARY,
-                arguments = listOf(navArgument("chapterId") { type = NavType.LongType }),
+                arguments = listOf(
+                    navArgument("chapterId") { type = NavType.LongType },
+                    navArgument("tab") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                ),
             ) { entry ->
                 val chapterId = entry.arguments?.getLong("chapterId") ?: 0L
                 ChapterAssetsScreen(
                     chapterId = chapterId,
+                    initialTabId = entry.arguments?.getString("tab"),
                     onBack = { navController.popBackStack() },
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                     onOpenChapter = { cid -> navController.navigate(Routes.read(cid)) },

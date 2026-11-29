@@ -201,5 +201,9 @@ class SummaryPlanner(
         fun isCurrentSummary(version: String?): Boolean =
             version != null &&
                 (version == SUMMARY_VERSION || version.startsWith("$SUMMARY_VERSION-"))
+
+        /** 本章是否已有当前版本的可用总结（三条件判定，一章到底/全书分析的跳过判定同源） */
+        fun hasCurrentSummary(asset: com.studyfriend.app.data.db.ChapterAssetEntity?): Boolean =
+            asset != null && isCurrentSummary(asset.promptVersion) && asset.summaryMd.isNotBlank()
     }
 }

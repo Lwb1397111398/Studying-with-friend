@@ -3,6 +3,8 @@ package com.studyfriend.app.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,6 +30,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -60,6 +65,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.studyfriend.app.R
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.study.ChapterAnalysisState
 import com.studyfriend.app.data.study.NoteRunState
 import com.studyfriend.app.data.study.RoughRunState
 import kotlin.math.roundToInt
@@ -68,11 +74,14 @@ import kotlin.math.roundToInt
 // 从 ReadScreen.kt 拆出（2026-10-11 结构批次）：工具 chips 行/状态行/字号弹层/划词浮条
 
 /**
- * 章节「工具 chips 行」（P7 收纳，合并原 ActionBar + NoteBar + 总结按钮）：
- * 一行小 chip（粗读/讲解/总结/要点）常驻，只有「有事发生」（进行中/中断/失败/待归并/
- * 讲解中断/占用提示）时下方才出现状态行；稳态只剩「标记读完」一行小字。
- * 全部状态推导表达式与原七态 ActionBar/NoteBar 一致，仅布局压缩。
+ * 章节「工具 chips 行」（P7 收纳 → 2026-11-29「一章到底」合并轮）：
+ * 一行小 chip（一章到底/导图/要点/朗读）常驻，只有「有事发生」（进行中/中断/失败/
+ * 待归并/讲解中断/占用提示）时下方才出现状态行；稳态只剩「标记读完」一行小字。
+ * 「一章到底」chip = 原「粗读/讲解/总结」三钮合并（老板拍板）：一次点击串行跑完
+ * 粗读→讲解→总结，完成态（数据推导三件齐）变「总结包」直达入口；长按弹单步
+ * 重做菜单（重读/重新讲解走原 force 确认+原 Runner，状态反馈链不变）。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ChapterToolsRow(
     chapterId: Long,
@@ -88,6 +97,12 @@ internal fun ChapterToolsRow(
     gateLabel: String?,
     noteUnitCount: Int,
     noteValidCount: Int,
+    /** 一章到底 Runner 状态（2026-11-29） */
+    chapterAnalysisState: ChapterAnalysisState = ChapterAnalysisState.Idle,
+    /** 本章已有当前版本总结资产（数据推导，完成态 chip 变「总结包」） */
+    hasCurrentSummary: Boolean = false,
+    /** 本章总结包已有导图（「导图」chip 显示条件） */
+    hasMindmap: Boolean = false,
     ttsActive: Boolean = false,
     /** 第九波：TTS 暂停中（chip 变「继续朗读」，点击恢复续播） */
     ttsPaused: Boolean = false,
@@ -103,6 +118,10 @@ internal fun ChapterToolsRow(
     onMarkDone: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenSummary: () -> Unit,
+    onChapterStart: () -> Unit = {},
+    onChapterStop: () -> Unit = {},
+    onChapterClear: () -> Unit = {},
+    onOpenMindmap: () -> Unit = {},
 ) {
     val runningThis = runState is RoughRunState.Running && runState.chapterId == chapterId
     val runningOther = runState is RoughRunState.Running && runState.chapterId != chapterId
@@ -120,9 +139,26 @@ internal fun ChapterToolsRow(
     val roughBusy = runState is RoughRunState.Running || runState is RoughRunState.Queued
     val noteBusy = (gateLabel != null && !noteRunningThis && !noteQueuedThis) || roughBusy
 
+    // 一章到底状态推导（2026-11-29）：Running 分阶段显示子进度；完成态由数据推导
+    // （三件齐）判定而非 runner 终态——进程重启后 chip 仍正确显示「总结包」
+    val chapterRunning = chapterAnalysisState as? ChapterAnalysisState.Running
+    val chapterRunningThis = chapterRunning?.chapterId == chapterId
+    val chapterQueuedThis = (chapterAnalysisState as? ChapterAnalysisState.Queued)?.chapterId == chapterId
+    val chapterInterruptedThis =
+        chapterAnalysisState is ChapterAnalysisState.Interrupted && chapterAnalysisState.chapterId == chapterId
+    val chapterFailedThis =
+        chapterAnalysisState is ChapterAnalysisState.Failed && chapterAnalysisState.chapterId == chapterId
+    val chapterSucceededThis =
+        chapterAnalysisState is ChapterAnalysisState.Succeeded && chapterAnalysisState.chapterId == chapterId
+    val chapterBusy = chapterAnalysisState is ChapterAnalysisState.Running || chapterAnalysisState is ChapterAnalysisState.Queued
+    val hasAllAssets = paragraphCount > 0 && !pureToc && allMarked && hasGist &&
+        (noteUnitCount == 0 || noteValidCount == noteUnitCount) && hasCurrentSummary
+
     // force 重读/重生成会覆盖既有标注：二次确认防误触（原 ActionBar/NoteBar 保留）
     var showRoughForceConfirm by remember { mutableStateOf(false) }
     var showNoteForceConfirm by remember { mutableStateOf(false) }
+    // 一章到底长按菜单（单步重做入口）
+    var showChapterMenu by remember { mutableStateOf(false) }
 
     // 阅读主题包（第六波）：固定暗纸色（墨玉/纯黑）下全局浅色主题的 chip 文字/描边
     // 对比不足（装机实录「粗读/朗读」暗琥珀压黑棕几乎不可见）——文字跟随纸色，
@@ -141,52 +177,66 @@ internal fun ChapterToolsRow(
                 .padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 粗读 chip：未开始→粗读；断点→继续 x/y；已标完→重读（force 确认）；进行中→灰显进度；
-            // 规划阶段（total 还是 0，AI 正在通读本章拆讲解单元）显示「规划中」不显示 0/0（装机实录「看不到进度」）
-            val roughRunning = runState as? RoughRunState.Running
-            val roughLabel = when {
-                pureToc || paragraphCount == 0 -> "目录章"
-                // 续跑（断点跳块 skipped>0）明说「续跑」，与重读可区分（2026-11-28 老板误会「低效重读」）
-                runningThis -> when {
-                    (roughRunning?.total ?: 0) == 0 -> "粗读规划中"
-                    (roughRunning?.skipped ?: 0) > 0 -> "续跑 ${roughRunning!!.done}/${roughRunning.total}"
-                    else -> "粗读 ${roughRunning!!.done}/${roughRunning.total}"
+            // 一章到底 chip：未完成→点一下跑完三件套；三件齐→「总结包」直达；
+            // 进行中显示阶段进度（规划态显示「规划中」不显示 0/0，装机实录「看不到进度」）；
+            // 续跑（断点跳块 skipped>0）明说「续跑」与重读可区分（2026-11-28 口径）
+            Box {
+                val analysisLabel = when {
+                    pureToc || paragraphCount == 0 -> "目录章"
+                    chapterRunningThis -> when (chapterRunning!!.phase) {
+                        "粗读" -> when {
+                            chapterRunning.subTotal == 0 -> "粗读规划中"
+                            chapterRunning.skipped > 0 -> "续跑 ${chapterRunning.subDone}/${chapterRunning.subTotal}"
+                            else -> "粗读 ${chapterRunning.subDone}/${chapterRunning.subTotal}"
+                        }
+                        "讲解" -> if (chapterRunning.subTotal == 0) "讲解规划中" else "讲解 ${chapterRunning.subDone}/${chapterRunning.subTotal}"
+                        else -> "总结中"
+                    }
+                    chapterQueuedThis -> "排队中"
+                    hasAllAssets -> "总结包"
+                    else -> "一章到底"
                 }
-                queuedThis -> "粗读排队中"
-                allMarked -> "重读"
-                partiallyMarked -> "继续 $markedCount/$paragraphCount"
-                else -> "粗读"
+                val analysisEnabled = paragraphCount > 0 && !pureToc && !chapterBusy && !roughBusy && !noteBusy
+                LongPressChip(
+                    label = analysisLabel,
+                    enabled = analysisEnabled,
+                    chipText = chipText,
+                    chipBorder = chipBorder,
+                    onClick = { if (hasAllAssets) onOpenSummary() else onChapterStart() },
+                    onLongClick = { showChapterMenu = true },
+                )
+                DropdownMenu(expanded = showChapterMenu, onDismissRequest = { showChapterMenu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("重读本章（覆盖现有标注）") },
+                        onClick = {
+                            showChapterMenu = false
+                            showRoughForceConfirm = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("重新生成讲解（覆盖现有讲解）") },
+                        onClick = {
+                            showChapterMenu = false
+                            showNoteForceConfirm = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("打开总结包") },
+                        onClick = {
+                            showChapterMenu = false
+                            onOpenSummary()
+                        },
+                    )
+                }
             }
-            AssistChip(
-                onClick = { if (allMarked) showRoughForceConfirm = true else onStart() },
-                enabled = paragraphCount > 0 && !pureToc && !roughBusy && !runningOther,
-                label = { Text(roughLabel) },
-                colors = chipColors,
-                border = chipBorder,
-            )
-            // 讲解 chip：无可讲解单元（纯目录章等）不显示；规划态同粗读（装机实录「看不到进度」）
-            if (noteUnitCount > 0) {
-                val noteRunning = noteState as? NoteRunState.Running
-                val noteLabel = when {
-                    noteRunningThis -> if ((noteRunning?.total ?: 0) == 0) "讲解规划中" else "讲解 ${noteRunning!!.done}/${noteRunning.total}"
-                    noteQueuedThis -> "讲解排队中"
-                    noteValidCount == noteUnitCount -> "讲解 ✓"
-                    noteValidCount > 0 -> "讲解 $noteValidCount/$noteUnitCount"
-                    else -> "讲解 $noteUnitCount"
-                }
+            // 本章导图直达（2026-11-29 老板拍板「空出来的位置放导图」）：总结包有导图才显示
+            if (hasMindmap) {
                 AssistChip(
-                    onClick = {
-                        if (noteValidCount == noteUnitCount) showNoteForceConfirm = true else onNoteGenerate()
-                    },
-                    enabled = !noteBusy,
-                    label = { Text(noteLabel) },
+                    onClick = onOpenMindmap,
+                    label = { Text("导图") },
                     colors = chipColors,
                     border = chipBorder,
                 )
-            }
-            // 章末总结入口：本章已粗读标注即可进入（M5 §3.7）
-            if (markedCount > 0) {
-                AssistChip(onClick = onOpenSummary, label = { Text("总结") }, colors = chipColors, border = chipBorder)
             }
             // 要点卡开关：本章要点存在才显示
             if (hasGist) {
@@ -218,6 +268,100 @@ internal fun ChapterToolsRow(
 
         // 状态行：只在有事发生时出现（P7 收纳核心）
         when {
+            // 一章到底分支（2026-11-29）：优先于单步 Runner 分支（互斥保证同时只有一条链活跃，
+            // 长按菜单单步重做走旧 Runner 时落到后面的 rough/note 分支）
+            chapterRunningThis -> {
+                val r = chapterRunning!!
+                val label: String
+                val progress: Float
+                when (r.phase) {
+                    "粗读" -> when {
+                        r.subTotal == 0 -> {
+                            label = "搭子正在通读本章，规划讲解单元…"
+                            progress = -1f
+                        }
+                        r.skipped > 0 -> {
+                            label = "从断点续跑 ${r.subDone}/${r.subTotal}（已完成 ${r.skipped} 块直接跳过）"
+                            progress = r.subDone.toFloat() / r.subTotal
+                        }
+                        else -> {
+                            label = "搭子正在粗读 ${r.subDone}/${r.subTotal}"
+                            progress = r.subDone.toFloat() / r.subTotal
+                        }
+                    }
+                    "讲解" -> when {
+                        r.subTotal == 0 -> {
+                            label = "搭子正在准备讲解，先规划讲解单元…"
+                            progress = -1f
+                        }
+                        else -> {
+                            label = "搭子正在讲解 ${r.subDone}/${r.subTotal}"
+                            progress = r.subDone.toFloat() / r.subTotal
+                        }
+                    }
+                    else -> {
+                        label = "搭子正在生成本章总结包…"
+                        progress = -1f
+                    }
+                }
+                TaskProgressRow(label = label, progress = progress, onStop = onChapterStop)
+            }
+
+            chapterQueuedThis -> {
+                TaskProgressRow(label = "排队等待中（搭子正忙别的 AI 任务）", progress = 0f, onStop = onChapterStop)
+            }
+
+            chapterInterruptedThis -> {
+                ToolStatusRow {
+                    Text(
+                        chapterAnalysisState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onChapterStart) { Text("续跑") }
+                        TextButton(onClick = onChapterClear) { Text("知道了") }
+                    }
+                }
+            }
+
+            chapterFailedThis -> {
+                ToolStatusRow {
+                    Text(
+                        chapterAnalysisState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onChapterStart) { Text("重试") }
+                        if (chapterAnalysisState.keyIssue) {
+                            TextButton(onClick = onOpenSettings) { Text("去设置") }
+                        }
+                    }
+                }
+            }
+
+            chapterSucceededThis -> {
+                ToolStatusRow {
+                    Text(
+                        chapterAnalysisState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = onOpenSummary) { Text("打开总结包") }
+                        if (!readDone) {
+                            TextButton(onClick = onMarkDone) { Text("标记本章读完") }
+                        }
+                        if ((runState as? RoughRunState.Succeeded)?.degraded == true) {
+                            // 粗读归并降级过：可只补一次归并升级为真要点，不必全量重跑
+                            OutlinedButton(onClick = onMerge, enabled = !runningOther && !chapterBusy) { Text("重试归并") }
+                        }
+                        TextButton(onClick = onChapterClear) { Text("知道了") }
+                    }
+                }
+            }
+
             runningThis -> {
                 val r = runState as RoughRunState.Running
                 if (r.total == 0) {
@@ -333,8 +477,8 @@ internal fun ChapterToolsRow(
                 }
             }
 
-            // 另一项 AI 任务占用（总结/总览）：粗读进度行已在上面的分支覆盖粗读占用
-            gateLabel != null && !noteRunningThis && !roughBusy -> {
+            // 另一项 AI 任务占用（总结/总览/他章的一章到底）：自己章的进度行已被上面分支覆盖
+            gateLabel != null && !noteRunningThis && !roughBusy && !chapterRunningThis && !chapterQueuedThis -> {
                 ToolStatusRow {
                     Text(
                         "另一项 AI 任务进行中，请稍候",
@@ -401,6 +545,55 @@ private fun ToolStatusRow(content: @Composable () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) { content() }
+}
+
+/**
+ * 可长按 chip（2026-11-29 一章到底）：AssistChip 的 onClick 不支持 onLongClick，
+ * Surface+combinedClickable 复刻 AssistChip 观感（32dp 高/小圆角/同款内边距），
+ * 长按弹单步重做菜单。disabled 态文字 38% 透明 + 描边弱化，对齐 AssistChip 语义。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LongPressChip(
+    label: String,
+    enabled: Boolean,
+    chipText: Color,
+    chipBorder: BorderStroke?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        // 透明底对齐 AssistChip flat 观感：阅读主题包（纯黑/墨玉）下显式 surface 是全局
+        // 浅色底板，主题暖白文字压浅底对比不足（装机实录一章到底显灰）
+        color = Color.Transparent,
+        border = when {
+            chipBorder != null -> chipBorder
+            else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        },
+        modifier = Modifier.combinedClickable(
+            enabled = enabled,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        ),
+    ) {
+        Box(
+            Modifier
+                .heightIn(min = 32.dp)
+                .padding(horizontal = 16.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                color = when {
+                    !enabled -> chipText.copy(alpha = 0.38f)
+                    chipText != Color.Unspecified -> chipText
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+    }
 }
 
 /** 进行中状态条：文案 + 细进度条 + 停止。progress<0 = 规划阶段不定进度条（来回扫） */

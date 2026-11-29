@@ -109,17 +109,20 @@ class M4bUiSmokeTest {
     }
 
     @Test
-    fun notebar_showsGenerateWhenNoNotes() {
+    fun chapterChip_showsStartWhenNoNotes() {
         setContent()
-        // P7 工具行收纳：讲解入口变成 chip（seed 1 个讲解单元 → 「讲解 1」）
-        awaitText("讲解 1")
+        // 一章到底合并轮（2026-11-29）：旧「讲解 1」chip 并入「一章到底」
+        //（无粗读标注未三件齐 → 起跑态文案）
+        awaitText("一章到底")
         awaitText("重点段落") // 段落流正常渲染
     }
 
     @Test
-    fun notebar_showsAllGeneratedWithRegenerate() = runBlocking {
+    fun chapterChip_showsStartWhenNotesComplete() = runBlocking {
         seedValidNote()
         setContent()
-        awaitText("讲解 ✓") // 全部已生成态；「重新生成」入口在点击后的 force 确认弹窗
+        // 讲解已全生成但无粗读要点/总结（本章未三件齐）→ chip 仍为起跑态「一章到底」；
+        // 讲解卡本体渲染由 notecard_rendersAllSections 覆盖
+        awaitText("一章到底")
     }
 }

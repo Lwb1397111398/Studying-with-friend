@@ -86,6 +86,16 @@ import java.time.LocalDate
 /** SAF 文件名清洗：替换 Windows/Android 文件系统非法字符 */
 internal fun safeFileName(name: String) = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
 
+/** 资产页签 id（路由 tab 参数用）与显示名，顺序一一对应：总结/导图/记忆/自测/复述 */
+internal val TAB_IDS = listOf("summary", "mindmap", "memory", "quiz", "recall")
+internal val TAB_LABELS = mapOf(
+    "summary" to "总结",
+    "mindmap" to "导图",
+    "memory" to "记忆",
+    "quiz" to "自测",
+    "recall" to "复述",
+)
+
 /**
  * 章末总结页（计划 M5 §3.4）：无资产 → 生成面板（CTA / 流式增量 / 失败重试）；
  * 有资产 → 总结 / 导图 / 记忆 / 自测 四 Tab。重新生成会清空本章自测作答（提示确认）。
@@ -101,6 +111,8 @@ fun ChapterAssetsScreen(
     onOpenChapter: (Long) -> Unit = {},
     /** P1-③ 引用溯源：总结/串联胶囊点击跳阅读页指定段（章 id + 段 id） */
     onOpenPara: (chapterId: Long, paraId: Long) -> Unit = { _, _ -> },
+    /** 一章到底轮（2026-11-29）：路由 tab 参数直达指定页签（如 "mindmap"=导图）；空=总结 */
+    initialTabId: String? = null,
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
     val db = app.database
@@ -113,7 +125,8 @@ fun ChapterAssetsScreen(
     val runState by produceState<SummaryRunState>(SummaryRunState.Idle) {
         runner.state.collect { withContext(Dispatchers.Main) { value = it } }
     }
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    // 初始页签由路由 tab 参数决定（导图 chip 直达）；此后用户切换照常记忆
+    var tab by rememberSaveable { mutableIntStateOf(TAB_IDS.indexOf(initialTabId).coerceAtLeast(0)) }
     var confirmRegen by rememberSaveable { mutableStateOf(false) }
     var exportContent by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -312,7 +325,7 @@ private fun AssetTabs(
     onParaRef: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val titles = listOf("总结", "导图", "记忆", "自测", "复述")
+    val titles = TAB_IDS.map { TAB_LABELS.getValue(it) }
     Column(modifier = modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = tab) {
             titles.forEachIndexed { i, t ->
