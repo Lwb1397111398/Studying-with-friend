@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,6 +92,7 @@ import com.studyfriend.app.data.study.dedupeBookTerms
 import com.studyfriend.app.data.study.latestWrongAttempts
 import com.studyfriend.app.data.study.nextStreakMilestone
 import com.studyfriend.app.data.study.streakMilestoneHit
+import com.studyfriend.app.ui.components.SegmentedTabs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -141,6 +145,7 @@ fun ReviewScreen(
                             chapterId = row.chapterId, qIndex = row.qIndex, answer = answer,
                             verdict = verdict, feedback = row.explain.takeIf { it.isNotBlank() },
                             createdAt = System.currentTimeMillis(),
+                            source = row.source,
                         ),
                     )
                 }
@@ -150,7 +155,6 @@ fun ReviewScreen(
         return
     }
 
-        Column(Modifier.fillMaxSize()) {
         // P1-⑤ 激励统计：统计卡（今日目标环/连续/累计）+ 热力图卡，refreshKey 让撤销评分后重查
         var statsRefresh by remember { mutableIntStateOf(0) }
         val today = remember { java.time.LocalDate.now().toString() }
@@ -169,30 +173,6 @@ fun ReviewScreen(
         val canUndo by produceState(initialValue = false, statsRefresh) {
             value = app.database.reviewLogDao().latest() != null
         }
-        ReadingStatsCard(stats, goalMinutes)
-        // P1 复习两小招：一键撤销上次评分（有评分日志才显示；撤销后 refreshKey 触发列表与统计重查）
-        if (canUndo) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                TextButton(onClick = {
-                    app.appScope.launch {
-                        val ok = repo.undoLastReview()
-                        withContext(Dispatchers.Main) {
-                            if (ok) {
-                                statsRefresh++
-                                android.widget.Toast.makeText(
-                                    app, "已撤销上次评分", android.widget.Toast.LENGTH_SHORT,
-                                ).show()
-                            }
-                        }
-                    }
-                }) { Text("撤销上次评分") }
-            }
-        }
-        HeatMapCard(summary = stats, goalMinutes = goalMinutes)
-        ReviewTabs(selected = tab, onSelect = { tab = it })
 
         // P1 复习两小招：排序模式持久化（坏值回退 risk）
         var sortMode by remember { mutableStateOf("risk") }
@@ -202,12 +182,102 @@ fun ReviewScreen(
             app.appScope.launch { app.settingsRepo.saveReviewSortMode(mode) }
         }
 
-        // 列表区吃掉头部卡之外的剩余高度：头部堆叠（统计+热力图+页签）再高也压不扁列表，
-        // Robolectric 小视口下 LazyColumn 不会落到 0 高不进语义树（2026-11-15 回归根因）
-        Box(Modifier.weight(1f)) {
+        // 统一在单一 LazyColumn 顶部收集三页签状态，确保小屏/平板共用一个顺滑纵向滚动轴（且保持语义树单滚容器不变）
+        val now = remember { System.currentTimeMillis() }
+        val dueList = if (tab == 0) {
+            repo.dueListWithBookFlow(now).collectAsStateWithLifecycle(initialValue = emptyList()).value
+        } else {
+            emptyList()
+        }
+        val visibleDue = remember(dueList) {
+            dueList.distinctBy {
+                if (it.item.itemType == DbValues.ITEM_TERM) "term_${it.item.id}" else it.item.bookId to it.item.chapterId
+            }
+        }
+        val sortedDue = remember(visibleDue, sortMode) {
+            when (sortMode) {
+                "due" -> visibleDue.sortedBy { it.item.dueAt }
+                "random" -> visibleDue.shuffled(java.util.Random(now))
+                else -> {
+                    val risk = visibleDue.associate { it.item.id to Fsrs.retrievability(it.item, now) }
+                    visibleDue.sortedWith(compareBy({ risk[it.item.id] ?: 0.0 }, { it.item.dueAt }))
+                }
+            }
+        }
+        val contBookChapter by produceState<Pair<com.studyfriend.app.data.db.BookEntity, com.studyfriend.app.data.db.ChapterEntity>?>(
+            null,
+            tab,
+            visibleDue.isEmpty(),
+        ) {
+            value = if (tab == 0 && visibleDue.isEmpty()) {
+                val book = repo.shelfFlow().first().firstOrNull {
+                    it.status == DbValues.BOOK_READY && it.lastReadAt != null && it.lastReadChapterId != null
+                }
+                book?.let { b -> repo.chapter(b.lastReadChapterId!!)?.let { ch -> b to ch } }
+            } else {
+                null
+            }
+        }
+        val wrongRows by produceState<List<WrongRow>?>(initialValue = null, tab) {
+            if (tab == 1) value = loadWrongRows(repo)
+        }
+        var wrongExpandedKey by rememberSaveable { mutableStateOf<String?>(null) }
+
+        val termsData by produceState<TermsData?>(initialValue = null, tab) {
+            if (tab == 2) {
+                val rows = repo.chaptersWithTerms()
+                val groups = buildTermGroups(rows)
+                val dedupedByBook = rows.groupBy { it.bookId }.mapValues { (_, bookRows) ->
+                    dedupeBookTerms(
+                        bookRows.map { TermChapter(it.chapterTitle, KeyTermsCodec.decode(it.keyTermsJson), it.chapterId) },
+                        bookRows.map { it.chapterId },
+                    )
+                }
+                value = TermsData(groups, dedupedByBook)
+            }
+        }
+        var expandedTermChapter by rememberSaveable { mutableStateOf<String?>(null) }
+        val termScope = rememberCoroutineScope()
+        val termContext = LocalContext.current
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
+            item(key = "stats_card") { ReadingStatsCard(stats, goalMinutes) }
+            // P1 复习两小招：一键撤销上次评分（有评分日志才显示；撤销后 refreshKey 触发列表与统计重查）
+            if (canUndo) {
+                item(key = "undo_row") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = {
+                            app.appScope.launch {
+                                val ok = repo.undoLastReview()
+                                withContext(Dispatchers.Main) {
+                                    if (ok) {
+                                        statsRefresh++
+                                        android.widget.Toast.makeText(
+                                            app, "已撤销上次评分", android.widget.Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            }
+                        }) { Text("撤销上次评分") }
+                    }
+                }
+            }
+            item(key = "heatmap_card") { HeatMapCard(summary = stats, goalMinutes = goalMinutes) }
+            item(key = "review_tabs") { ReviewTabs(selected = tab, onSelect = { tab = it }) }
             when (tab) {
-                0 -> DuePane(
-                    repo = repo,
+                0 -> duePaneItems(
+                    sorted = sortedDue,
+                    now = now,
+                    sortMode = sortMode,
+                    onSortModeChange = setSortMode,
+                    contBookChapter = contBookChapter,
+                    onContinueRead = onContinueRead,
                     onStart = { due ->
                         // 会话状态写回切主线程（与项目线程纪律一致）
                         app.appScope.launch {
@@ -215,17 +285,44 @@ fun ReviewScreen(
                             withContext(Dispatchers.Main) { session = s }
                         }
                     },
-                    sortMode = sortMode,
-                    onSortModeChange = setSortMode,
-                    onContinueRead = onContinueRead,
                 )
-                1 -> WrongBookPane(repo = repo, onRetest = { rows ->
-                    wrongSession = WrongSession(rows.first().bookTitle, rows)
-                })
-                else -> TermsPane(repo = repo)
+                1 -> wrongBookPaneItems(
+                    rows = wrongRows,
+                    expandedKey = wrongExpandedKey,
+                    onToggleExpand = { rowKey ->
+                        wrongExpandedKey = if (wrongExpandedKey == rowKey) null else rowKey
+                    },
+                    onRetest = { rows ->
+                        wrongSession = WrongSession(rows.first().bookTitle, rows)
+                    },
+                )
+                else -> termsPaneItems(
+                    data = termsData,
+                    expandedChapter = expandedTermChapter,
+                    onToggleChapter = { chKey ->
+                        expandedTermChapter = if (expandedTermChapter == chKey) null else chKey
+                    },
+                    onScheduleBookTerms = { g, deduped ->
+                        val tNow = System.currentTimeMillis()
+                        termScope.launch {
+                            repo.scheduleReviews(
+                                deduped.map { d ->
+                                    com.studyfriend.app.data.db.ReviewItemEntity(
+                                        bookId = g.bookId, chapterId = d.chapterId,
+                                        title = d.term, intervalIdx = 0, dueAt = tNow,
+                                        itemType = DbValues.ITEM_TERM,
+                                    )
+                                },
+                            )
+                            android.widget.Toast.makeText(
+                                termContext, "已加入 ${deduped.size} 个术语（重复的自动跳过）",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
+                )
             }
         }
-    }
 }
 
 /** 统计卡数据（体验增量轮）：minutesByDay 一次查出后内存汇总；P1-⑤ byDay 供热力图复用 */
@@ -282,7 +379,7 @@ private fun ReadingStatsCard(stats: ReadingSummary?, goalMinutes: Int) {
             }
             StatCell(
                 label = if (streakMilestoneHit(stats?.streakDays ?: 0) != null)
-                    "连续 🎉达成" else "连续",
+                    "连续 · 已达成" else "连续",
                 value = "${stats?.streakDays ?: 0} 天",
                 emphasized = streakMilestoneHit(stats?.streakDays ?: 0) != null,
                 modifier = Modifier.weight(1f),
@@ -296,11 +393,12 @@ private fun ReadingStatsCard(stats: ReadingSummary?, goalMinutes: Int) {
     }
 }
 
-/** 每日目标进度环（P1-⑤）：38dp 圆环，达成后满圈琥珀色 + 中心对勾 */
+/** 每日目标进度环（P1-⑤）：38dp 圆环，达成后满圈琥珀/鼠尾草强调色 + 中心对勾 */
 @Composable
 private fun ProgressRing(progress: Float, goalMet: Boolean) {
     val track = MaterialTheme.colorScheme.surfaceVariant
-    val arcColor = if (goalMet) Color(0xFFFFB74D) else MaterialTheme.colorScheme.primary
+    val doneColor = MaterialTheme.colorScheme.secondary
+    val arcColor = if (goalMet) doneColor else MaterialTheme.colorScheme.primary
     Box(contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(38.dp)) {
             val stroke = 4.dp.toPx()
@@ -323,7 +421,7 @@ private fun ProgressRing(progress: Float, goalMet: Boolean) {
             }
         }
         if (goalMet) {
-            Text("✓", style = MaterialTheme.typography.labelMedium, color = Color(0xFFFFB74D))
+            Text("✓", style = MaterialTheme.typography.labelMedium, color = doneColor)
         }
     }
 }
@@ -388,7 +486,7 @@ private fun HeatMapCard(summary: ReadingSummary?, goalMinutes: Int) {
     }
 }
 
-/** 格子矩阵：列=周（周一顶行），近 17 周含本周；未来日期不画 */
+/** 格子矩阵：列=周（周一顶行），近 17 周含本周；自适应格子宽，支持点按看当日详情 */
 @Composable
 private fun ReadingHeatMap(
     byDay: List<com.studyfriend.app.data.db.DayMinutes>,
@@ -399,39 +497,59 @@ private fun ReadingHeatMap(
     highColor: Color,
     onPickDay: (String) -> Unit,
 ) {
-    val cell = 15.dp
     val gap = 3.dp
     val weeks = 17
     val minutesMap = remember(byDay) { byDay.associate { it.day to it.minutes } }
     // 本周周一（中国习惯周一为一周之首），列 0 = 16 周前的周一
-    val mondayThisWeek = remember { java.time.LocalDate.now().minusDays((java.time.LocalDate.now().dayOfWeek.value - 1).toLong()) }
-    val gridStart = remember { mondayThisWeek.minusWeeks((weeks - 1).toLong()) }
+    val today = remember { java.time.LocalDate.now() }
+    val mondayThisWeek = remember(today) { today.minusDays((today.dayOfWeek.value - 1).toLong()) }
+    val gridStart = remember(mondayThisWeek) { mondayThisWeek.minusWeeks((weeks - 1).toLong()) }
     val density = LocalDensity.current
     val dayOf = { col: Int, row: Int -> gridStart.plusWeeks(col.toLong()).plusDays(row.toLong()) }
-    Canvas(
-        Modifier
-            .fillMaxWidth()
-            .height(cell * 7 + gap * 6),
-    ) {
-        val cellPx = (cell + gap).toPx()
-        val side = cell.toPx()
-        for (col in 0 until weeks) {
-            for (row in 0..6) {
-                val d = dayOf(col, row)
-                if (d.isAfter(java.time.LocalDate.now())) continue
-                val m = minutesMap[d.toString()] ?: 0
-                val color = when {
-                    m == 0 -> emptyColor
-                    m < goalMinutes / 2 -> lowColor
-                    m < goalMinutes -> midColor
-                    else -> highColor
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cell = remember(maxWidth) {
+            ((maxWidth - gap * (weeks - 1)) / weeks).coerceIn(8.dp, 16.dp)
+        }
+        val totalW = cell * weeks + gap * (weeks - 1)
+        val totalH = cell * 7 + gap * 6
+        val latestOnPick by rememberUpdatedState(onPickDay)
+        val cellStepPx = with(density) { (cell + gap).toPx() }
+        Canvas(
+            Modifier
+                .size(width = totalW, height = totalH)
+                .pointerInput(gridStart, minutesMap, cellStepPx) {
+                    detectTapGestures { offset ->
+                        val col = (offset.x / cellStepPx).toInt()
+                        val row = (offset.y / cellStepPx).toInt()
+                        if (col in 0 until weeks && row in 0..6) {
+                            val d = dayOf(col, row)
+                            if (!d.isAfter(today)) {
+                                val m = minutesMap[d.toString()] ?: 0
+                                latestOnPick("$d · 阅读 $m 分钟")
+                            }
+                        }
+                    }
+                },
+        ) {
+            val side = cell.toPx()
+            for (col in 0 until weeks) {
+                for (row in 0..6) {
+                    val d = dayOf(col, row)
+                    if (d.isAfter(today)) continue
+                    val m = minutesMap[d.toString()] ?: 0
+                    val color = when {
+                        m == 0 -> emptyColor
+                        m < goalMinutes / 2 -> lowColor
+                        m < goalMinutes -> midColor
+                        else -> highColor
+                    }
+                    drawRoundRect(
+                        color = color,
+                        topLeft = Offset(col * cellStepPx, row * cellStepPx),
+                        size = Size(side, side),
+                        cornerRadius = CornerRadius(side * 0.2f),
+                    )
                 }
-                drawRoundRect(
-                    color = color,
-                    topLeft = Offset(col * cellPx, row * cellPx),
-                    size = Size(side, side),
-                    cornerRadius = CornerRadius(side * 0.2f),
-                )
             }
         }
     }
@@ -454,37 +572,14 @@ private fun StatCell(label: String, value: String, emphasized: Boolean = false, 
     }
 }
 
-/** 三 Tab 胶囊分段（替代老式下划线 TabRow）：选中 primaryContainer 底 */
+/** 三 Tab 胶囊分段：统一走共享 SegmentedTabs 组件 */
 @Composable
 private fun ReviewTabs(selected: Int, onSelect: (Int) -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        listOf("今日复习", "错题本", "术语").forEachIndexed { i, t ->
-            val sel = selected == i
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(
-                        if (sel) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                    )
-                    .clickable { onSelect(i) }
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    t,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (sel) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
+    SegmentedTabs(
+        titles = listOf("今日复习", "错题本", "术语"),
+        selectedIndex = selected,
+        onSelect = onSelect,
+    )
 }
 
 /** 评估会话：到期行 + 进页时固化的题目快照（空列表 = 无题退化单问） */
@@ -506,161 +601,136 @@ private suspend fun buildSession(repo: BookRepository, due: DueItem): ReviewSess
 
 // ---------- Tab 0：今日复习 ----------
 
-@Composable
-private fun DuePane(
-    repo: BookRepository,
-    onStart: (DueItem) -> Unit,
+private fun LazyListScope.duePaneItems(
+    sorted: List<DueItem>,
+    now: Long,
     sortMode: String,
     onSortModeChange: (String) -> Unit,
-    onContinueRead: (chapterId: Long) -> Unit = {},
+    contBookChapter: Pair<com.studyfriend.app.data.db.BookEntity, com.studyfriend.app.data.db.ChapterEntity>?,
+    onContinueRead: (chapterId: Long) -> Unit,
+    onStart: (DueItem) -> Unit,
 ) {
-    // now 进页固化：跨天停留不翻转，重进页面重新收集拿新 now
-    val now = remember { System.currentTimeMillis() }
-    val due by repo.dueListWithBookFlow(now)
-        .collectAsStateWithLifecycle(initialValue = emptyList())
-    // M5 契约防御（计划 §2.4）：同章多行（如重命名后再排期）只展示一条。
-    // 批D：术语行不参与去重——同一首现章可挂多个术语，按 item.id 逐行展示
-    val visible = remember(due) {
-        due.distinctBy { if (it.item.itemType == com.studyfriend.app.data.db.DbValues.ITEM_TERM) "term_${it.item.id}" else it.item.bookId to it.item.chapterId }
-    }
-    // P1 复习两小招：排序切换——risk=最快要忘优先（默认）/ due=到期序 / random=随机（进页随机一次不跳动）
-    val sorted = remember(visible, sortMode) {
-        when (sortMode) {
-            "due" -> visible.sortedBy { it.item.dueAt }
-            "random" -> visible.shuffled(java.util.Random(now))
-            else -> {
-                val risk = visible.associate { it.item.id to Fsrs.retrievability(it.item, now) }
-                visible.sortedWith(compareBy({ risk[it.item.id] ?: 0.0 }, { it.item.dueAt }))
-            }
-        }
-    }
-    if (visible.isEmpty()) {
-        // 空态续读卡（第八波实景：空态区大片空白，顺势引导回书——复用书架「继续读」语义，
-        // 最近在读=lastReadAt 非空的 READY 书，与书架横幅同口径）
-        val cont = produceState<Pair<com.studyfriend.app.data.db.BookEntity, com.studyfriend.app.data.db.ChapterEntity>?>(null) {
-            val book = repo.shelfFlow().first().firstOrNull {
-                it.status == DbValues.BOOK_READY && it.lastReadAt != null && it.lastReadChapterId != null
-            }
-            if (book != null) {
-                repo.chapter(book.lastReadChapterId!!)?.let { ch -> value = book to ch }
-            }
-        }
-        // 空态续读卡（第八波实景：空态区大片空白，顺势引导回书——复用书架「继续读」语义，
-        // 最近在读=lastReadAt 非空的 READY 书，与书架横幅同口径）。EmptyState 自身
-        // fillMaxSize 居中，卡用 Box 底部对齐浮在下方，不与空态抢高度
-        Box(Modifier.fillMaxSize()) {
+    if (sorted.isEmpty()) {
+        item(key = "due_empty") {
             EmptyState(
                 title = "今天没有要复习的",
                 subtitle = "读完一章后，这里会帮你安排复习",
                 icon = Icons.Filled.Refresh,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 8.dp),
             )
-            cont.value?.let { (book, ch) ->
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 24.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onContinueRead(ch.id) },
+        }
+        contBookChapter?.let { (book, ch) ->
+            item(key = "due_continue") {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                        Text(
-                            "继续读",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "《${book.title}》· ${ch.title}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onContinueRead(ch.id) },
+                    ) {
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                            Text(
+                                "继续读",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "《${book.title}》· ${ch.title}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
         }
         return
     }
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        item(key = "sort_row") {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "排序",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                listOf(
-                    "risk" to "最快要忘",
-                    "due" to "到期序",
-                    "random" to "随机",
-                ).forEach { (mode, label) ->
-                    val sel = sortMode == mode
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(
-                                if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                            )
-                            .clickable { onSortModeChange(mode) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
+    item(key = "sort_row") {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "排序",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            listOf(
+                "risk" to "最快要忘",
+                "due" to "到期序",
+                "random" to "随机",
+            ).forEach { (mode, label) ->
+                val sel = sortMode == mode
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(
+                            if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
                         )
-                    }
+                        .clickable { onSortModeChange(mode) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
-        items(sorted, key = { it.item.id }) { d ->
-            val overdueDays = ((now - d.item.dueAt) / DAY_MS).toInt()
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onStart(d) },
+    }
+    items(sorted, key = { it.item.id }) { d ->
+        val overdueDays = ((now - d.item.dueAt) / DAY_MS).toInt()
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 5.dp)
+                .clickable { onStart(d) },
+        ) {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(d.item.title, style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            if (d.item.itemType == com.studyfriend.app.data.db.DbValues.ITEM_TERM) "术语卡 · ${d.bookTitle}" else d.bookTitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    val overdue = overdueDays > 0
+                Column(Modifier.weight(1f)) {
+                    Text(d.item.title, style = MaterialTheme.typography.titleSmall)
                     Text(
-                        if (overdue) "逾期 $overdueDays 天" else "今天到期",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .background(
-                                (if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                                    .copy(alpha = 0.10f),
-                                RoundedCornerShape(999.dp),
-                            )
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        if (d.item.itemType == DbValues.ITEM_TERM) "术语卡 · ${d.bookTitle}" else d.bookTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                val overdue = overdueDays > 0
+                Text(
+                    if (overdue) "逾期 $overdueDays 天" else "今天到期",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .background(
+                            (if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                                .copy(alpha = 0.10f),
+                            RoundedCornerShape(999.dp),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
             }
         }
     }
@@ -837,7 +907,7 @@ private fun VerdictButton(
 ) {
     val content: @Composable () -> Unit = {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(label, style = MaterialTheme.typography.labelLarge)
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
             Text(
                 if (days != null) "约 $days 天" else "",
                 style = MaterialTheme.typography.labelSmall,
@@ -846,13 +916,15 @@ private fun VerdictButton(
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
+                maxLines = 1,
             )
         }
     }
+    val padding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
     if (filled) {
-        Button(onClick = onClick, modifier = modifier) { content() }
+        Button(onClick = onClick, modifier = modifier, contentPadding = padding) { content() }
     } else {
-        OutlinedButton(onClick = onClick, modifier = modifier) { content() }
+        OutlinedButton(onClick = onClick, modifier = modifier, contentPadding = padding) { content() }
     }
 }
 
@@ -860,10 +932,12 @@ private fun VerdictButton(
 
 /** 错题行展示数据：题干从该章资产 quizJson 按 qIndex 回查；资产缺失 missing=true（计划 §2.3 文案） */
 private data class WrongRow(
+    val bookId: Long,
     val bookTitle: String,
     val chapterTitle: String,
     val chapterId: Long,
     val qIndex: Int,
+    val source: String,
     val question: String,
     val correctAnswer: String,
     val explain: String,
@@ -888,10 +962,12 @@ private suspend fun loadWrongRows(repo: BookRepository): List<WrongRow> {
             }
             val q = qs.getOrNull(w.qIndex - DbValues.NOTE_Q_BASE)
             WrongRow(
+                bookId = w.bookId,
                 bookTitle = w.bookTitle,
                 chapterTitle = w.chapterTitle,
                 chapterId = w.chapterId,
                 qIndex = w.qIndex,
+                source = w.source,
                 question = q?.q?.takeIf { it.isNotBlank() } ?: "讲解自问（原讲解已更新）",
                 correctAnswer = q?.a ?: "",
                 explain = "",
@@ -905,10 +981,12 @@ private suspend fun loadWrongRows(repo: BookRepository): List<WrongRow> {
             }
             val q = qs.getOrNull(w.qIndex)
             WrongRow(
+                bookId = w.bookId,
                 bookTitle = w.bookTitle,
                 chapterTitle = w.chapterTitle,
                 chapterId = w.chapterId,
                 qIndex = w.qIndex,
+                source = w.source,
                 question = q?.q?.takeIf { it.isNotBlank() } ?: "第 ${w.qIndex + 1} 题",
                 correctAnswer = q?.a ?: "",
                 explain = q?.explain ?: "",
@@ -924,76 +1002,82 @@ private suspend fun loadWrongRows(repo: BookRepository): List<WrongRow> {
 private suspend fun repoNotesOnce(repo: BookRepository, chapterId: Long): List<CheckQuestion> =
     repo.notesOnce(chapterId).flatMap { decodeCheckQuestions(it.questionsJson) }
 
-@Composable
-private fun WrongBookPane(repo: BookRepository, onRetest: (List<WrongRow>) -> Unit) {
-    // 一次性加载（null = 加载中）：错题本无实时性要求，进页快照即可
-    val rows by produceState<List<WrongRow>?>(initialValue = null) {
-        value = loadWrongRows(repo)
-    }
+private fun LazyListScope.wrongBookPaneItems(
+    rows: List<WrongRow>?,
+    expandedKey: String?,
+    onToggleExpand: (String) -> Unit,
+    onRetest: (List<WrongRow>) -> Unit,
+) {
     when {
-        rows == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-        rows!!.isEmpty() -> EmptyState(
-            title = "错题本是空的",
-            subtitle = "自测答错的题会出现在这里，方便考前翻看",
-            icon = Icons.Filled.Warning,
-        )
+        rows == null -> item(key = "wrong_loading") {
+            Box(
+                Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator() }
+        }
+        rows.isEmpty() -> item(key = "wrong_empty") {
+            EmptyState(
+                title = "错题本是空的",
+                subtitle = "自测答错的题会出现在这里，方便考前翻看",
+                icon = Icons.Filled.Warning,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+            )
+        }
         else -> {
-            var expandedKey by rememberSaveable { mutableStateOf<String?>(null) }
-            LazyColumn(Modifier.fillMaxSize()) {
-                rows!!.groupBy { it.bookTitle }.forEach { (book, rs) ->
-                    item(key = "header_$book") {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = 20.dp, top = 14.dp, bottom = 4.dp, end = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                book,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            // 学习闭环轮：整书错题重测（总结包已更新的 missing 行不可测）
-                            val retestable = rs.filter { !it.missing }
-                            if (retestable.isNotEmpty()) {
-                                TextButton(onClick = { onRetest(retestable) }) {
-                                    Text("重测本书错题（${retestable.size}）")
-                                }
+            rows.groupBy { it.bookId }.forEach { (bookId, rs) ->
+                val book = rs.first().bookTitle
+                item(key = "wrong_book_$bookId") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 20.dp, top = 14.dp, bottom = 4.dp, end = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            book,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        // 学习闭环轮：整书错题重测（总结包已更新的 missing 行不可测）
+                        val retestable = rs.filter { !it.missing }
+                        if (retestable.isNotEmpty()) {
+                            TextButton(onClick = { onRetest(retestable) }) {
+                                Text("重测本书错题（${retestable.size}）")
                             }
                         }
                     }
-                    items(rs, key = { "${it.chapterId}_${it.qIndex}" }) { r ->
-                        val rowKey = "${r.chapterId}_${r.qIndex}"
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { expandedKey = if (expandedKey == rowKey) null else rowKey }
-                                .padding(horizontal = 20.dp, vertical = 10.dp),
-                        ) {
-                            Text(r.question, style = MaterialTheme.typography.bodyLarge)
+                }
+                items(rs, key = { "wrong_${it.chapterId}_${it.source}_${it.qIndex}" }) { r ->
+                    val rowKey = "${r.chapterId}_${r.source}_${r.qIndex}"
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleExpand(rowKey) }
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                    ) {
+                        Text(r.question, style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            if (r.missing) "${r.chapterTitle} · 总结包已更新，题目内容不可用"
+                            else "${r.chapterTitle} · 我的作答：${r.myAnswer}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (expandedKey == rowKey) {
                             Text(
-                                if (r.missing) "${r.chapterTitle} · 总结包已更新，题目内容不可用"
-                                else "${r.chapterTitle} · 我的作答：${r.myAnswer}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                "参考答案：${r.correctAnswer.ifBlank { "（原题已随总结包更新）" }}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(top = 6.dp),
                             )
-                            if (expandedKey == rowKey) {
-                                Text(
-                                    "参考答案：${r.correctAnswer.ifBlank { "（原题已随总结包更新）" }}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.padding(top = 6.dp),
-                                )
-                                if (r.explain.isNotBlank()) {
-                                    Text(r.explain, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (!r.feedback.isNullOrBlank()) {
-                                    Text("当时反馈：${r.feedback}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
+                            if (r.explain.isNotBlank()) {
+                                Text(r.explain, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (!r.feedback.isNullOrBlank()) {
+                                Text("当时反馈：${r.feedback}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        HorizontalDivider()
                     }
+                    HorizontalDivider()
                 }
             }
         }
@@ -1083,110 +1167,93 @@ private fun WrongSessionPane(
 
 // ---------- Tab 2：术语卡盒（学习闭环轮） ----------
 
-@Composable
-private fun TermsPane(repo: BookRepository) {
-    // 一次性加载：术语无实时性要求，进页快照
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    data class TermsData(
-        val rows: List<com.studyfriend.app.data.db.ChapterTermsRow>,
-        val groups: List<TermBookGroup>,
-    )
-    val data by produceState<TermsData?>(initialValue = null) {
-        val rows = repo.chaptersWithTerms()
-        value = TermsData(rows, buildTermGroups(rows))
-    }
+private data class TermsData(
+    val groups: List<TermBookGroup>,
+    val dedupedByBook: Map<Long, List<DedupedTerm>>,
+)
+
+private fun LazyListScope.termsPaneItems(
+    data: TermsData?,
+    expandedChapter: String?,
+    onToggleChapter: (String) -> Unit,
+    onScheduleBookTerms: (TermBookGroup, List<DedupedTerm>) -> Unit,
+) {
     when {
-        data == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-        data!!.groups.isEmpty() -> EmptyState(
-            title = "还没有术语卡",
-            subtitle = "读完章节、完成粗读后，每章的关键术语和大白话解释会汇集到这里",
-            icon = Icons.Filled.Star,
-        )
+        data == null -> item(key = "terms_loading") {
+            Box(
+                Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator() }
+        }
+        data.groups.isEmpty() -> item(key = "terms_empty") {
+            EmptyState(
+                title = "还没有术语卡",
+                subtitle = "读完章节、完成粗读后，每章的关键术语和大白话解释会汇集到这里",
+                icon = Icons.Filled.Star,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+            )
+        }
         else -> {
-            // 手风琴：一次展开一章，翻看不迷路
-            var expandedChapter by rememberSaveable { mutableStateOf<String?>(null) }
-            LazyColumn(Modifier.fillMaxSize()) {
-                data!!.groups.forEach { g ->
-                    item(key = "book_${g.bookTitle}") {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 20.dp, top = 14.dp, bottom = 4.dp, end = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                g.bookTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            // 批D：全书术语（跨章去重）一键进复习排期——翻转卡走今日复习流
-                            val bookRows = data!!.rows.filter { it.bookId == g.bookId }
-                            val deduped = dedupeBookTerms(
-                                bookRows.map { TermChapter(it.chapterTitle, KeyTermsCodec.decode(it.keyTermsJson)) },
-                                bookRows.map { it.chapterId },
-                            )
-                            if (deduped.isNotEmpty()) {
-                                TextButton(onClick = {
-                                    val now = System.currentTimeMillis()
-                                    scope.launch {
-                                        repo.scheduleReviews(
-                                            deduped.map { d ->
-                                                com.studyfriend.app.data.db.ReviewItemEntity(
-                                                    bookId = g.bookId, chapterId = d.chapterId,
-                                                    title = d.term, intervalIdx = 0, dueAt = now,
-                                                    itemType = com.studyfriend.app.data.db.DbValues.ITEM_TERM,
-                                                )
-                                            },
-                                        )
-                                        android.widget.Toast.makeText(
-                                            context, "已加入 ${deduped.size} 个术语（重复的自动跳过）",
-                                            android.widget.Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
-                                }) { Text("加入复习（${deduped.size} 词）") }
+            data.groups.forEach { g ->
+                item(key = "terms_book_${g.bookId}") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 20.dp, top = 14.dp, bottom = 4.dp, end = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            g.bookTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        // 批D：全书术语（跨章去重）一键进复习排期——翻转卡走今日复习流
+                        val deduped = data.dedupedByBook[g.bookId].orEmpty()
+                        if (deduped.isNotEmpty()) {
+                            TextButton(onClick = { onScheduleBookTerms(g, deduped) }) {
+                                Text("加入复习（${deduped.size} 词）")
                             }
                         }
                     }
-                    g.chapters.forEach { ch ->
-                        // 章唯一键：书名+章名（章节 id 不在分组结构里，重名章用文本区分已够用）
-                        val chKey = "${g.bookTitle}_${ch.chapterTitle}"
-                        item(key = "ch_$chKey") {
-                            Column(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable { expandedChapter = if (expandedChapter == chKey) null else chKey }
-                                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                            ) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(ch.chapterTitle, style = MaterialTheme.typography.bodyLarge)
-                                    Text(
-                                        "${ch.terms.size} 词",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                if (expandedChapter == chKey) {
-                                    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        ch.terms.forEach { t ->
-                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Text(
-                                                    t.term,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                )
-                                                Text(
-                                                    t.plain,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                            }
+                }
+                g.chapters.forEachIndexed { ci, ch ->
+                    // 章唯一键优先用 chapterId，避免重名章或重名书冲突闪退
+                    val chKey = if (ch.chapterId > 0L) "ch_${ch.chapterId}" else "${g.bookId}_${ci}_${ch.chapterTitle}"
+                    item(key = "terms_$chKey") {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleChapter(chKey) }
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(ch.chapterTitle, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    "${ch.terms.size} 词",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (expandedChapter == chKey) {
+                                Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ch.terms.forEach { t ->
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                t.term,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                            Text(
+                                                t.plain,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f),
+                                            )
                                         }
                                     }
                                 }
                             }
-                            HorizontalDivider()
                         }
+                        HorizontalDivider()
                     }
                 }
             }

@@ -47,6 +47,7 @@ internal object PageTurn {
         lineHpx: Float,
         gapPx: Float,
         textW: Float,
+        extraHeightPx: (ReadRow) -> Float = { 0f },
     ): Int {
         if (rows.isEmpty()) return 0
         val from = fromRows.coerceIn(0, rows.size - 1)
@@ -54,15 +55,15 @@ internal object PageTurn {
             var acc = 0f
             var i = from
             while (i < rows.size && acc < budgetPx) {
-                acc += estimateRowHeightPx(rows[i], charsPerLine, lineHpx, gapPx, textW)
+                acc += estimateRowHeightPx(rows[i], charsPerLine, lineHpx, gapPx, textW) + extraHeightPx(rows[i])
                 i++
             }
             i.coerceAtMost(rows.size - 1)
         } else {
             var acc = 0f
             var i = from - 1
-            while (i > 0 && acc + estimateRowHeightPx(rows[i], charsPerLine, lineHpx, gapPx, textW) < budgetPx) {
-                acc += estimateRowHeightPx(rows[i], charsPerLine, lineHpx, gapPx, textW)
+            while (i > 0 && acc + estimateRowHeightPx(rows[i], charsPerLine, lineHpx, gapPx, textW) + extraHeightPx(rows[i]) < budgetPx) {
+                acc += estimateRowHeightPx(rows[i], charsPerLine, lineHpx, gapPx, textW) + extraHeightPx(rows[i])
                 i--
             }
             i.coerceAtLeast(0)

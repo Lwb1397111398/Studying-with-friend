@@ -134,9 +134,9 @@ class SummaryPlanner(
         // 写库窗口内取消/异常整体回滚，不会出现"作答被清而资产旧"或"资产新而种子缺"
         val outcome = SummaryOutcome(result.questions.size, retried)
         db.withTransaction {
-            // 重生成清空本章作答：题目身份随资产版本失效（评审 P1-3）；失败路径到不了这里，旧资产绝不覆盖
+            // 重生成仅清空本章自测题作答（题目身份随总结包失效）；保留讲解自问（source=NOTE）作答
             if (db.chapterAssetDao().byChapter(chapterId) != null) {
-                db.quizAttemptDao().deleteForChapter(chapterId)
+                db.quizAttemptDao().deleteSummaryForChapter(chapterId)
             }
             db.chapterAssetDao().upsert(
                 ChapterAssetEntity(
@@ -152,17 +152,23 @@ class SummaryPlanner(
                     createdAt = System.currentTimeMillis(),
                 ),
             )
-            // 排期种子：1 天首期，M6 负责推进；先清同章全部旧排期行（唯一键含 title，章改名后 IGNORE 挡不住；
-            // 含 done 行——其无读取方，重生成即开启新一轮周期），再插新种子
-            db.reviewItemDao().deleteForChapter(chapterId)
-            db.reviewItemDao().insertAll(
-                listOf(
-                    ReviewItemEntity(
-                        bookId = chapter.bookId, chapterId = chapterId, title = chapter.title,
-                        intervalIdx = 0, dueAt = System.currentTimeMillis() + FIRST_DUE_MS,
+            // 排期种子：已有活跃章节复习卡时仅同步章名，保留 FSRS 记忆参数、复习日志与术语卡不被误杀；
+            // 仅首次生成总结包时插入 1 天首期新种子
+            val existing = db.reviewItemDao().activeChapterItem(chapterId)
+            if (existing != null) {
+                if (existing.title != chapter.title) {
+                    db.reviewItemDao().updateTitle(existing.id, chapter.title)
+                }
+            } else {
+                db.reviewItemDao().insertAll(
+                    listOf(
+                        ReviewItemEntity(
+                            bookId = chapter.bookId, chapterId = chapterId, title = chapter.title,
+                            intervalIdx = 0, dueAt = System.currentTimeMillis() + FIRST_DUE_MS,
+                        ),
                     ),
-                ),
-            )
+                )
+            }
         }
         outcome
     }

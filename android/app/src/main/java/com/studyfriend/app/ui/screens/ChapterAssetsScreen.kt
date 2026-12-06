@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -28,11 +29,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import com.studyfriend.app.ui.components.SegmentedTabs
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -327,11 +327,7 @@ private fun AssetTabs(
 ) {
     val titles = TAB_IDS.map { TAB_LABELS.getValue(it) }
     Column(modifier = modifier.fillMaxSize()) {
-        TabRow(selectedTabIndex = tab) {
-            titles.forEachIndexed { i, t ->
-                Tab(selected = tab == i, onClick = { onTab(i) }, text = { Text(t) })
-            }
-        }
+        SegmentedTabs(titles = titles, selectedIndex = tab, onSelect = onTab)
         when (tab) {
             0 -> Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -689,6 +685,7 @@ private fun SelfCheckCard(
     onAnswer: (answer: String, verdict: String) -> Unit = { _, _ -> },
 ) {
     var revealed by rememberSaveable("selfcheck", index.toString()) { mutableStateOf(false) }
+    var selectedVerdict by rememberSaveable("selfcheck_verdict", index.toString()) { mutableStateOf<String?>(null) }
     Surface(shape = MaterialTheme.shapes.medium, tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
@@ -700,7 +697,15 @@ private fun SelfCheckCard(
                 Text("答：${question.a}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("答对" to "CORRECT", "模糊" to "PARTIAL", "答错" to "WRONG").forEach { (label, verdict) ->
-                        OutlinedButton(onClick = { onAnswer(question.q, verdict) }) { Text(label) }
+                        val onPick = {
+                            selectedVerdict = verdict
+                            onAnswer(question.q, verdict)
+                        }
+                        if (selectedVerdict == verdict) {
+                            Button(onClick = onPick) { Text(label) }
+                        } else {
+                            OutlinedButton(onClick = onPick) { Text(label) }
+                        }
                     }
                 }
             }
@@ -714,8 +719,16 @@ private fun MemoryPane(asset: ChapterAssetEntity, onParaRef: (Int) -> Unit = {},
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val app = context.applicationContext as StudyApp
-    val tts = remember { TtsPlayer(AndroidTtsEngine(app), scope, SherpaTtsEngine(app), EdgeTtsEngine(app)) }
+    val ttsEngine = remember { AndroidTtsEngine(app) }
+    val sherpaEngine = remember { SherpaTtsEngine(app) }
+    val edgeEngine = remember { EdgeTtsEngine(app) }
+    val tts = remember { TtsPlayer(ttsEngine, scope, sherpaEngine, edgeEngine) }
     LaunchedEffect(Unit) {
+        val rate = app.settingsRepo.ttsRate()
+        ttsEngine.rate = rate
+        sherpaEngine.rate = rate
+        edgeEngine.rate = rate
+        edgeEngine.voice = app.settingsRepo.ttsEdgeVoice()
         tts.mode = when (app.settingsRepo.ttsEngineMode()) {
             SettingsRepository.TTS_ENGINE_LOCAL -> TtsEngineMode.LOCAL
             SettingsRepository.TTS_ENGINE_EDGE -> TtsEngineMode.EDGE
@@ -776,8 +789,10 @@ private fun MindmapPane(
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
         val bytes = pendingPng
         if (uri != null && bytes != null) {
-            runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } }
-                .onFailure { Log.w("MindmapPane", "导出 PNG 失败", it) }
+            val ok = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            }.onFailure { Log.w("MindmapPane", "导出 PNG 失败", it) }.isSuccess
+            Toast.makeText(context, if (ok) "导图已保存" else "导出失败", Toast.LENGTH_SHORT).show()
         }
         pendingPng = null
     }

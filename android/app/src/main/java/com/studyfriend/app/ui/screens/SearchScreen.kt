@@ -8,12 +8,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,7 +86,7 @@ fun SearchScreen(
         searching = false
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
         TopAppBar(
             title = { Text("全书搜索") },
             navigationIcon = {
@@ -111,8 +113,16 @@ fun SearchScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            list == null -> Unit
-            list.isEmpty() -> EmptyState(title = "没有找到", subtitle = "换个关键词试试")
+            list == null -> EmptyState(
+                title = "输入关键词搜索全书",
+                subtitle = "支持搜索正文段落，点击命中直接跳回原文",
+                icon = Icons.Filled.Search,
+            )
+            list.isEmpty() -> EmptyState(
+                title = "没有找到",
+                subtitle = "换个关键词试试",
+                icon = Icons.Filled.Search,
+            )
             else -> {
                 Text(
                     if (list.size >= SEARCH_LIMIT) "命中较多，只显示前 $SEARCH_LIMIT 处" else "共 ${list.size} 处",

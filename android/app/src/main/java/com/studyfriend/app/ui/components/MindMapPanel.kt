@@ -4,7 +4,6 @@ import android.util.Log
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
@@ -12,8 +11,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
+import com.studyfriend.app.ui.theme.LocalDarkTheme
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -86,7 +85,7 @@ fun MindMapPanel(
     onMapChanged: (String) -> Unit,
     onController: (MapController) -> Unit,
     modifier: Modifier = Modifier,
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = LocalDarkTheme.current,
     onPngReady: (String) -> Unit = {},
     onNodeClick: (String) -> Unit = {},
 ) {
@@ -118,7 +117,7 @@ fun MindMapPanel(
                     android.os.Build.PRODUCT.contains("sdk_gphone") ||
                     android.os.Build.MODEL.contains("Emulator", ignoreCase = true)
                 if (isEmulator) setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                setBackgroundColor(android.graphics.Color.WHITE)
+                setBackgroundColor(if (latestDark.value) 0xFF1C1712.toInt() else 0xFFFAF6EF.toInt())
                 webChromeClient = object : android.webkit.WebChromeClient() {
                     override fun onConsoleMessage(message: android.webkit.ConsoleMessage?): Boolean {
                         val m = message ?: return true
@@ -158,6 +157,7 @@ fun MindMapPanel(
             wv.destroy()
         },
         update = { wv ->
+            wv.setBackgroundColor(if (latestDark.value) 0xFF1C1712.toInt() else 0xFFFAF6EF.toInt())
             if (!pageLoaded) return@AndroidView
             val ctl = MapController(wv)
             val isInit = initedJson == null
@@ -168,6 +168,9 @@ fun MindMapPanel(
                     Log.i("MindMap", "init map, ${mapJson.length} chars")
                     latestOnController.value(ctl)
                     ctl.init(mapJson, latestDark.value)
+                    lastEditable = latestEditable.value
+                    ctl.setEditable(latestEditable.value)
+                    lastDark = latestDark.value
                 } else {
                     ctl.setData(mapJson)
                 }

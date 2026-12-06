@@ -48,10 +48,10 @@ class NotesExporterTest {
         val d = db()
         val b = d.bookDao().insert(book("测试之书"))
         val c1 = d.chapterDao().insertAll(listOf(chapter(b, 0, "第一章 总则")))[0]
-        d.paragraphDao().insertAll(listOf(para(c1, 0, "民事主体的合法权益受法律保护。")))
+        val p1 = d.paragraphDao().insertAll(listOf(para(c1, 0, "民事主体的合法权益受法律保护。")))[0]
         d.paraNoteDao().insert(
             ParaNoteEntity(
-                chapterId = c1, paraIds = "[0]", title = "〔第1段〕基本原则",
+                chapterId = c1, paraIds = "[$p1]", title = "〔第1段〕基本原则",
                 friendly = "这条讲的是民法的基石：保护民事主体的权益。",
                 analogy = "像小区门禁守着业主权益", keyPointsJson = "[]",
                 memoryHook = null, questionsJson = null,
@@ -60,7 +60,7 @@ class NotesExporterTest {
         )
         d.paraMemoDao().insert(
             ParaMemoEntity(
-                bookId = b, chapterId = c1, paraId = 0L, paraIdx = 0,
+                bookId = b, chapterId = c1, paraId = p1, paraIdx = 0,
                 quote = "民事主体的合法权益", text = "划重点：权益保护", createdAt = 2_000L,
             ),
         )
@@ -95,6 +95,31 @@ class NotesExporterTest {
         assertFalse(r.hasContent)
         assertNull(r.file)
         assertTrue(r.summary.contains("还没有讲解或批注"))
+        }
+    }
+
+    @Test
+    fun secondChapter_resolvesOriginalTextByParaIdNotIdx() {
+        runBlocking {
+            val d = db()
+            val b = d.bookDao().insert(book("双章测试书"))
+            val chs = d.chapterDao().insertAll(listOf(chapter(b, 0, "第一章"), chapter(b, 1, "第二章")))
+            d.paragraphDao().insertAll(listOf(para(chs[0], 0, "第一章第一段"), para(chs[0], 1, "第一章第二段")))
+            val ch2Paras = d.paragraphDao().insertAll(listOf(para(chs[1], 0, "第二章首段重点法条"), para(chs[1], 1, "第二章次段")))
+            // 第 2 章首段 id >= 3，而章内 idx = 0；旧实现按 idx 查会全部查空
+            d.paraNoteDao().insert(
+                ParaNoteEntity(
+                    chapterId = chs[1], paraIds = "[${ch2Paras[0]}]", title = "第二章讲解",
+                    friendly = "这里是第二章首段的讲解。", analogy = null, keyPointsJson = "[]",
+                    memoryHook = null, questionsJson = null, model = "m", promptVersion = "v1", createdAt = 1_000L,
+                ),
+            )
+            val r = NotesExporter.build(d, d.bookDao().get(b)!!, File(System.getProperty("java.io.tmpdir")!!))
+            assertTrue(r.hasContent)
+            val md = r.file!!.readText()
+            assertTrue("第二章应精确摘出原文：$md", md.contains("> 原文：第二章首段重点法条"))
+            assertFalse(md.contains("第一章第一段"))
+            r.file!!.delete()
         }
     }
 

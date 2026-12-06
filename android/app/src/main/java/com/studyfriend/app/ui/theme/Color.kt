@@ -11,6 +11,10 @@ val MainBrownDark = Color(0xFF8A5426)
 val SoftGreen = Color(0xFF6B8F71)
 val Highlight = Color(0xFFE8C999)
 val ErrorRed = Color(0xFFB3402A)
+val ErrorRedDark = Color(0xFFE07A68)
+val InkMutedLight = Color(0xFF705E4C)
+val InkMutedDark = Color(0xFFB5A695)
+val TertiaryDark = Color(0xFF9FB9A3)
 
 // 浅色补充槽位（2026-11-15 UI 打磨轮）：卡片分层底色与描边，向纸色偏移
 val CardLight = Color(0xFFF6F0E5)      // surfaceContainer：比背景深半档的卡底

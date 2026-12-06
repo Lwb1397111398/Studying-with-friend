@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -75,6 +78,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -85,9 +91,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.round
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.studyfriend.app.R
 import com.studyfriend.app.StudyApp
+import com.studyfriend.app.ui.theme.LocalDarkTheme
+import com.studyfriend.app.ui.theme.findActivity
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.db.ChapterEntity
@@ -109,6 +118,7 @@ import com.studyfriend.app.data.tts.sentenceToParaIndex
 import com.studyfriend.app.data.tts.ttsSliceFrom
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import kotlin.math.ceil
 
 
 /** 长按划词选中态：段 id + 字符区间（闭）+ 浮条锚点（window 坐标） */
@@ -152,6 +162,8 @@ fun ReadScreen(
     /** 跳章（v7 第二参 paraId：书签/搜索定位段锚，-1=章头；第九波起 -1 语义=**从头读**，
      *  不再恢复该章旧位置——箭头/章尾卡/抽屉跳章都该看章头，位置恢复只留给「点书直达」） */
     onOpenChapter: (Long, Long) -> Unit = { _, _ -> },
+    onOpenSearch: (Long) -> Unit = {},
+    onOpenBookDetail: (Long) -> Unit = {},
     /** P5 章节树节行锚：非空时滚动定位到节标题段（匹配失败静默不滚动，见 findHighlightIndex） */
     highlight: String? = null,
     /** v7 全书搜索跳转锚：>=0 时直接滚到该段（优先级高于 highlight 与位置记忆） */
@@ -360,21 +372,54 @@ fun ReadScreen(
     // 浮条 offset 相对根 Box；Text 上报的是 window 坐标，根 Box 原点也要记一份换算
     var rootOrigin by remember { mutableStateOf(IntOffset.Zero) }
 
-    // 阅读主题包（第六波）：固定纸色时整页染主题底色；正文默认色走 LocalContentColor
-    // （Text 无显式 color 时自动取它）；follow=null 全走现状。弹层保持主题 chrome 不染纸色
+    // 阅读主题包（第六波）：固定纸色时整页及内部弹层同步切换 MaterialTheme + 系统栏图标亮暗；follow=null 跟随全局书房主题
     // 阅读字体（第七波）：LocalReadFontFamily 下发正文段与标题段（null=系统字体）
-    CompositionLocalProvider(
-        LocalReadingTheme provides readingTheme,
-        LocalReadFontFamily provides readFontFamily,
+    val globalDark = LocalDarkTheme.current
+    val effectiveDark = readingTheme?.isDark ?: globalDark
+    val activeView = LocalView.current
+    if (!activeView.isInEditMode) {
+        DisposableEffect(effectiveDark, globalDark, window) {
+            val w = window ?: activeView.context.findActivity()?.window
+            if (w != null) {
+                WindowCompat.getInsetsController(w, activeView).apply {
+                    isAppearanceLightStatusBars = !effectiveDark
+                    isAppearanceLightNavigationBars = !effectiveDark
+                }
+            }
+            onDispose {
+                val restoreW = window ?: activeView.context.findActivity()?.window
+                if (restoreW != null) {
+                    WindowCompat.getInsetsController(restoreW, activeView).apply {
+                        isAppearanceLightStatusBars = !globalDark
+                        isAppearanceLightNavigationBars = !globalDark
+                    }
+                }
+            }
+        }
+    }
+    MaterialTheme(
+        colorScheme = readingTheme?.toColorScheme(MaterialTheme.colorScheme) ?: MaterialTheme.colorScheme,
     ) {
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(readingTheme?.bg ?: Color.Transparent)
-            .onGloballyPositioned { rootOrigin = it.boundsInWindow().topLeft.round() },
-    ) {
-    CompositionLocalProvider(LocalContentColor provides (readingTheme?.text ?: LocalContentColor.current)) {
-    Column(Modifier.fillMaxSize()) {
+        CompositionLocalProvider(
+            LocalReadingTheme provides readingTheme,
+            LocalReadFontFamily provides readFontFamily,
+            LocalDarkTheme provides effectiveDark,
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(readingTheme?.bg ?: MaterialTheme.colorScheme.background)
+                    .onGloballyPositioned { rootOrigin = it.boundsInWindow().topLeft.round() },
+            ) {
+                CompositionLocalProvider(
+                    LocalContentColor provides (readingTheme?.text ?: MaterialTheme.colorScheme.onBackground),
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding(),
+                    ) {
             // 上/下章切换（M4a §3.4）：按同书章序跳转，边界章禁用
             val bookId = chapter?.bookId
             // lint 误报：lambda 内有显式 value 赋值，但规则对带 keys 重载的顶层赋值不识别（嵌套 collect 形态才识别）
@@ -419,6 +464,7 @@ fun ReadScreen(
             // 副行走主题次级色——否则墨玉/纯黑下顶栏还是浅底深字，正文区一页两色
             val topBarText = readingTheme?.text ?: LocalContentColor.current
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = readingTheme?.bg ?: MaterialTheme.colorScheme.surface,
                     titleContentColor = topBarText,
@@ -669,6 +715,21 @@ fun ReadScreen(
                         lineHpx = estLineHpx,
                         gapPx = estGapPx,
                         textW = textW,
+                        extraHeightPx = { row ->
+                            if (row is ReadRow.Para) {
+                                val unit = anchorById[row.p.id]
+                                val note = unit?.let { u ->
+                                    notesByParaIds[ParaIdsCodec.encode(u.members.map { it.id })]
+                                        ?.takeIf { NotePlanner.isCurrentNote(it.promptVersion) && it.friendly.isNotBlank() }
+                                }
+                                if (note != null) {
+                                    val approxChars = note.title.length + note.friendly.length +
+                                        (note.analogy?.length ?: 0) + (note.memoryHook?.length ?: 0) + 40
+                                    val cardLinePx = estLineHpx * 0.9f
+                                    ceil(approxChars / charsPerLine).coerceAtLeast(4f) * cardLinePx + estGapPx * 3f
+                                } else 0f
+                            } else 0f
+                        },
                     )
                     listState.animateScrollToItem((targetRows + extraHeadItems).coerceAtLeast(0))
                 }
@@ -864,6 +925,12 @@ fun ReadScreen(
                         app.appScope.launch { app.database.paraMemoDao().delete(m.memo.id) }
                     },
                     onDismiss = { showTocSheet = false },
+                    onOpenSearch = bookIdForMark?.let { bid ->
+                        { showTocSheet = false; onOpenSearch(bid) }
+                    },
+                    onOpenBookDetail = bookIdForMark?.let { bid ->
+                        { showTocSheet = false; onOpenBookDetail(bid) }
+                    },
                 )
             }
             LazyColumn(
@@ -1059,7 +1126,14 @@ fun ReadScreen(
                             IconButton(onClick = { jumpTts(-1) }, modifier = Modifier.size(36.dp)) {
                                 TtsPrevParaGlyph(tint = MaterialTheme.colorScheme.primary)
                             }
-                            IconButton(onClick = { pauseOrResumeTts() }, modifier = Modifier.size(36.dp)) {
+                            IconButton(
+                                onClick = { pauseOrResumeTts() },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .semantics {
+                                        contentDescription = if (ttsUi is TtsState.Paused) "继续朗读" else "暂停朗读"
+                                    },
+                            ) {
                                 if (ttsUi is TtsState.Paused) {
                                     Icon(
                                         Icons.Filled.PlayArrow,
@@ -1068,19 +1142,20 @@ fun ReadScreen(
                                         modifier = Modifier.size(22.dp),
                                     )
                                 } else {
-                                    // Pause 不在 material-icons-core 集（extended 要 +9MB）：
-                                    // 暂停用自绘双竖条，停止用自绘方块。
-                                    // 文案短词防换行（起点朗读轮加两跳段按钮后悬浮条变挤，实测换行）
+                                    // Pause 不在 material-icons-core 集（extended 要 +9MB）：双竖条自绘
                                     TtsPauseGlyph(tint = MaterialTheme.colorScheme.primary)
-                                    Text("暂停", style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                             IconButton(onClick = { jumpTts(1) }, modifier = Modifier.size(36.dp)) {
                                 TtsNextParaGlyph(tint = MaterialTheme.colorScheme.primary)
                             }
-                            IconButton(onClick = { ttsPlayer.stop(); ttsParaId = null }, modifier = Modifier.size(36.dp)) {
+                            IconButton(
+                                onClick = { ttsPlayer.stop(); ttsParaId = null },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .semantics { contentDescription = "停止朗读" },
+                            ) {
                                 TtsStopGlyph(tint = MaterialTheme.colorScheme.primary)
-                                Text("停止", style = MaterialTheme.typography.labelSmall)
                             }
                             Text(
                                 when (val s = ttsUi) {
@@ -1238,10 +1313,9 @@ fun ReadScreen(
                     trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
                 )
             }
-        }
-    }
-    }
-    }
+        } // Column
+        } // CompositionLocalProvider(LocalContentColor)
+        } // Box
 
     if (showFontSheet) {
         FontSizeSheet(
@@ -1349,6 +1423,8 @@ fun ReadScreen(
             onOpenSettings = onOpenSettings,
         )
     }
+        } // CompositionLocalProvider
+    } // MaterialTheme
 }
 
 /** 随手问上下文组装：章标题/要点 + 选中文字 + 所在段全文 + 前后段（截断在 QuickQa 内统一做）；

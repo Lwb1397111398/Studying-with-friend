@@ -45,10 +45,10 @@ internal object NotesExporter {
             // 显示原值；这里按阅读惯例从 1 起，顺序与章序一致）
             sb.append("## ").append(ch.idx + 1).append(". ").append(ch.title).append("\n\n")
 
-            // 段 idx → 原文（讲解卡引用原文摘录用；讲解按章一次查询建映射）
-            val paraTextByIdx: Map<Int, String> = if (notes.isNotEmpty()) {
+            // 段 id → 原文（paraIds 存的是 ParagraphEntity.id 全局主键，非章内 idx）
+            val paraTextById: Map<Long, String> = if (notes.isNotEmpty()) {
                 val paras = db.paragraphDao().byChapter(ch.id)
-                paras.associate { it.idx to it.text }
+                paras.associate { it.id to it.text }
             } else {
                 emptyMap()
             }
@@ -62,11 +62,11 @@ internal object NotesExporter {
                         sb.append("> 记忆锚点：").append(n.memoryHook).append("\n\n")
                     }
                     val members = ParaIdsCodec.decode(n.paraIds)
-                    val quote = members.mapNotNull { paraTextByIdx[it.toInt()] }
+                    val quote = members.mapNotNull { paraTextById[it] }
                         .joinToString(" ") { it.trim() }
                         .take(160)
                     if (quote.isNotBlank()) {
-                        sb.append("> 原文：").append(quote).append(if (paraTextByIdx.isNotEmpty() && quote.length >= 160) "…" else "").append("\n\n")
+                        sb.append("> 原文：").append(quote).append(if (paraTextById.isNotEmpty() && quote.length >= 160) "…" else "").append("\n\n")
                     }
                     sb.append(n.friendly.trim()).append("\n\n")
                     if (!n.analogy.isNullOrBlank()) {

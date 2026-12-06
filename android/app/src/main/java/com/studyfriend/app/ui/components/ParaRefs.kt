@@ -10,6 +10,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -83,15 +84,17 @@ internal fun RefAwareText(
     style: androidx.compose.ui.text.TextStyle,
     onParaRef: ((Int) -> Unit)?,
     modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
 ) {
     if (onParaRef != null && ParaRef.REGEX.containsMatchIn(text)) {
         Text(
             buildInlineWithRefs(text),
             style = style,
+            color = color,
             modifier = modifier,
             inlineContent = paraRefContents(text, onParaRef),
         )
     } else {
-        Text(buildInline(text), style = style, modifier = modifier)
+        Text(buildInline(text), style = style, color = color, modifier = modifier)
     }
 }

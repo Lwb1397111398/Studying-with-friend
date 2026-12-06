@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,29 +80,30 @@ fun AiLogScreen(onBack: () -> Unit) {
         },
     ) { padding ->
         if (sessions.isEmpty()) {
-            Box(
-                Modifier
-                    .padding(padding)
-                    .fillMaxSize()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    "还没有 AI 调用记录。\n\n粗读、讲解、随手问、总结等触发后，" +
-                        "这里会实时显示每次调用的流式输出、首字速度与耗时。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        } else {
-            LazyColumn(
+            EmptyState(
+                title = "还没有 AI 调用记录",
+                subtitle = "粗读、讲解、随手问、总结等触发后，这里会实时显示每次调用的流式输出、首字速度与耗时",
+                icon = Icons.Filled.Refresh,
                 modifier = Modifier
                     .padding(padding)
                     .fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            )
+        } else {
+            Box(
+                Modifier
+                    .padding(padding)
+                    .fillMaxSize(),
+                contentAlignment = Alignment.TopCenter,
             ) {
-                items(sessions, key = { it.id }) { s -> AiLogCard(s, nowMs.value) }
+                LazyColumn(
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .fillMaxSize(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(sessions, key = { it.id }) { s -> AiLogCard(s, nowMs.value) }
+                }
             }
         }
     }

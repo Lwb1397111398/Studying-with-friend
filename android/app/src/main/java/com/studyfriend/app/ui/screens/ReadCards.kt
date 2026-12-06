@@ -206,7 +206,11 @@ internal fun ParaRow(
                 .weight(1f)
                 .padding(
                     start = if (explained) 12.dp else 16.dp,
-                    end = if (explained) 12.dp else 16.dp,
+                    end = when {
+                        hasMemo -> 40.dp
+                        explained -> 12.dp
+                        else -> 16.dp
+                    },
                     // 标题段上方大留白拉开层级（下小留白贴正文）；普通段 8dp 上下（段间 16dp，
                     // 原 24dp 偏松——阅读体验轮收紧）；条文段 14dp（第八波，条号导航感）
                     top = when {
@@ -218,12 +222,17 @@ internal fun ParaRow(
                 ),
         ) {
             if (headingLevel > 0) {
-                // 节标题：一级（第X节/篇/回）字号+2 加粗主色；二三级（一、/（一）/1.）加粗原色
+                // 节标题：一级（第X节/篇/回）字号+2 加粗主色；二级（一、）字号+1；三级（1.）字号加粗
                 val level1 = headingLevel == 1
+                val headingFontSize = when (headingLevel) {
+                    1 -> fontSize + 2
+                    2 -> fontSize + 1
+                    else -> fontSize
+                }
                 SelectableText(
                     text = p.text,
                     style = bodyTextStyle(
-                        if (level1) fontSize + 2 else fontSize,
+                        headingFontSize,
                         lineHeightMult,
                         indentChars = 0,
                         fontFamily = LocalReadFontFamily.current,
@@ -312,7 +321,7 @@ private fun SelectableText(
     val layout = remember { mutableStateOf<TextLayoutResult?>(null) }
     val windowBounds = remember { mutableStateOf<Rect?>(null) }
     var handleDragging by remember { mutableStateOf(false) }
-    val highlight = MaterialTheme.colorScheme.primaryContainer
+    val highlight = LocalReadingTheme.current?.highlightBg ?: MaterialTheme.colorScheme.primaryContainer
     val halfPx = with(LocalDensity.current) { 24.dp.toPx() / 2 }
     val hitRadiusPx = with(LocalDensity.current) { 24.dp.toPx() }
     // 拖动中 highlightRange/回调随重组变化，泵闭包（Unit key 不重启）经 rememberUpdatedState 取最新
@@ -521,7 +530,7 @@ internal fun NextChapterCard(title: String, onClick: () -> Unit) {
 internal fun GistCard(gist: String, keyTermsJson: String?) {
     Surface(
         color = LocalReadingTheme.current?.cardBg ?: MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -566,10 +575,10 @@ internal fun NoteCard(
     when {
         note != null -> Surface(
             color = LocalReadingTheme.current?.cardBg ?: MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 4.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
         ) {
             Column(Modifier.padding(12.dp)) {
                 Text(note.title, style = MaterialTheme.typography.titleSmall)
@@ -621,7 +630,7 @@ internal fun NoteCard(
             "搭子正在讲这一段…",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
 
         else -> {}

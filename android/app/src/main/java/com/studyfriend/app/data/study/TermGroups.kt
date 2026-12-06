@@ -4,8 +4,12 @@ import com.studyfriend.app.data.db.ChapterTermsRow
 
 // 术语卡盒（学习闭环轮）：全书术语按书分组的组装纯函数（复习中心「术语」Tab 消费）
 
-/** 一章的术语卡：章名 + 该章 keyTerms（粗读时生成：术语 + 大白话解释） */
-data class TermChapter(val chapterTitle: String, val terms: List<KeyTermsCodec.TermPlain>)
+/** 一章的术语卡：章名 + 该章 keyTerms（粗读时生成：术语 + 大白话解释）；chapterId=0 为兼容测试缺省 */
+data class TermChapter(
+    val chapterTitle: String,
+    val terms: List<KeyTermsCodec.TermPlain>,
+    val chapterId: Long = 0L,
+)
 
 /** 一本书的术语组：书名 + 各章术语卡（按章序） */
 data class TermBookGroup(val bookId: Long, val bookTitle: String, val chapters: List<TermChapter>)
@@ -29,7 +33,7 @@ fun buildTermGroups(rows: List<ChapterTermsRow>): List<TermBookGroup> {
         val terms = KeyTermsCodec.decode(r.keyTermsJson).filter { it.term.isNotBlank() }
         if (terms.isEmpty()) continue
         titles.putIfAbsent(r.bookId, r.bookTitle)
-        groups.getOrPut(r.bookId) { mutableListOf() }.add(TermChapter(r.chapterTitle, terms))
+        groups.getOrPut(r.bookId) { mutableListOf() }.add(TermChapter(r.chapterTitle, terms, r.chapterId))
     }
     return groups.map { (bookId, chapters) -> TermBookGroup(bookId, titles.getValue(bookId), chapters) }
 }

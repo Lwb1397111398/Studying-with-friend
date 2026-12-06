@@ -318,12 +318,16 @@ class RoughReadPlanner(
         append("]}")
     }
 
-    /** 块结果落库：标注段写 aiAction/groupId/why（groupId=组首段 idx）；缺标段保持 NONE */
+    /** 块结果落库：标注段写 aiAction/groupId/why（groupId=组首段 idx）；容忍阈值内缺标段显式记 SKIP，防重跑命中不了断点缓存 */
     private suspend fun applyDecisions(block: RoughReadBlock, decisions: Map<Int, Decision>) {
         for (p in block.paragraphs) {
-            val d = decisions[p.idx] ?: continue
-            val groupId = if (d.action == AiAction.GROUP) d.groupStart?.toLong() else null
-            db.paragraphDao().updateAiAction(p.id, d.action.name, groupId, d.why)
+            val d = decisions[p.idx]
+            if (d == null) {
+                db.paragraphDao().updateAiAction(p.id, AiAction.SKIP.name, null, null)
+            } else {
+                val groupId = if (d.action == AiAction.GROUP) d.groupStart?.toLong() else null
+                db.paragraphDao().updateAiAction(p.id, d.action.name, groupId, d.why)
+            }
         }
     }
 

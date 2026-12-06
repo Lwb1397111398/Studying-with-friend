@@ -83,19 +83,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-- 2026-11-21 **阅读体验轮（本模块涉及面）**：①讲解卡所在的段落行重排（详见 M4a 2026-11-21 条）——「★ 讲/合并讲」胶囊删、why 收成一行「◆ 」主色小字、SKIP 段正常渲染；②**BookAnalysisRunner 一键分析全书**（实现在 M4a，编排复用本模块 NotePlanner）：逐章「粗读→讲解」，讲解走既有缓存判定——已生成章重跑零调用；讲解无单元（全 SKIP）直接成功零调用。BookAnalysisRunnerTest 4 例（坑：单元 2 路并发下假 chat 计数必须 AtomicInteger——本测试文件 FakeChat 注释里的旧坑）。
-
-- 2026-11-16 **P1-④③ 评分对照收尾+老板拍板**：11 段抽样对照评分（glm-5.3 生成 + 高智商评委 7 次）改写后均值 **23.27→24.55（+1.27/25），6 升 2 降 3 平**，制度目的段增益最大（+4/+3）；过程与数据落盘 `docs/基准集/评分对照记录.md`（基准集 25 段 + score_offline.py gen/judge2/report 三命令可复现）。评分抓出真缺陷：改写后 prompt 在 glm 上 2/11 段跑飞成无六标签纯 markdown（App 端 NotePlanner 解析失败），已加格式硬约束（回复首字符必须是 `<标题>` 的 `<` + 落笔前输出自检条），重生成验证六标签回归、重评 B03/B05 均 25/25。**老板拍板（AskUserQuestion）**：①「好讲解」五维标准（忠实/可懂/一句话说透/例子/覆盖各 0~5）确认生效，后续 prompt 验收均按此对照；②**promptVersion 维持不升级零烧钱**——旧讲解缓存照常显示，只有新生成才走新 prompt；想要旧章换新讲解在讲解卡点「重新生成」按章可控。
-
-- 2026-11-15 **P1-④② 讲解 prompt 法律向改写**（调研 `docs/调研/anx_ai_prompts_reference.dart` 全集存档，取其结构留我体系）：explain_note.txt 保留六标签格式/〔p编号〕规则/字数约束/学情注入/详略档位全部不动；新增①六类段落决策树（概念定义/构成要件/法条阐释/案例/学说争议/读者批注卡点，各类有明确的第一句讲法与展开顺序）；②约束清单五条（术语第一次出现给接地气解释；「谁对谁、谁欠谁」的权利义务框架展开；忠实红线——不编造原文没有的含义/法条编号/数字；空标签直接省略；**输出自检**——首字符必须是 `<标题>` 的 `<`、标签外禁止 markdown 标题行/开场白）。最后一条是评分对照抓出的修复：改写后首版在 glm-5.3 上 11 段中 2 段跑飞成无标签纯 markdown（App 端会解析失败），加硬约束后重生成验证格式回归。**防烧钱**：NOTE_VERSION 不动，旧讲解照常显示（缓存命中），新生成才走新 prompt。对照评分（11 段抽样均值 23.27→24.55，+1.27/25）见 `docs/基准集/评分对照记录.md`。
-
-
-- 2026-11-15 **P1-③ 引用溯源轮**（调研落地，SurfSense 白名单思路）：①explain_note.txt `<讲解>` 加〔p编号〕出处标记要求——编号必须来自 paragraphs 中出现过的编号，整篇 2~5 处；②`NotePlanner.runUnitOnce` 落库前 `ParaRef.stripInvalid` 剔除白名单外标记（软校验不整页重试零烧钱；白名单=texts.size，textsForPrompt 按 members 顺序产出只截尾——**标记编号 i ↔ paraIds[i] 严格对齐**）；③NoteCard 加 `onJumpPara` 参数：friendly 标记渲染成可点胶囊「段N」（`ui/components/ParaRefs.kt` 的 RefAwareText），点击经 ReadScreen rows 反查 `animateScrollToItem` 滚到段（TTS 跟随同款）；④**缓存零烧钱**：NOTE_VERSION 不动，旧讲解照常显示（无胶囊），新生成才带标记。**坑**：`InlineTextContent`/`appendInlineContent` 在 `androidx.compose.foundation.text` 不在 ui.text（Placeholder/PlaceholderVerticalAlign 才在 ui.text），jar 实查确认。
-- 2026-10-31 **优化轮批A1/A2+D2/D3**：①**讲解缓存失效真 bug 修复**——缓存判定从只比 promptVersion 改三条件：`existing.promptVersion == noteVersion(详略档位, 有学情) && existing.model == 实际讲解模型 && friendly 非空`；`noteVersion(detailLevel, hasLearnerContext)` 拼档位/学情后缀、`isCurrentNote` 前缀匹配（切「深入」档、换更强模型下一章立刻生效）；②**学情进讲解输入**——该章 para_memos 按 paraId 匹配 ≤10 条×60 字（MEMO_INPUT_MAX）拼 `unitMemos` 进单元输入 userJson `"memos"`，explain_note.txt prompt 加「读者学情」段；**防烧钱**：版本号只在该章有学情时才带后缀，无学情书缓存全命中零重讲；③**讲解自问落错题本**——讲解卡自测（ChapterAssetsScreen SelfCheckCard）三按钮「答对/模糊/答错」落 quiz_attempts `source="NOTE"`、`qIndex=NOTE_Q_BASE+i`（Room v10 见 M1），进错题重练数据源。
-
-- 2026-10-26 **数据安全与体验增量轮：AiTaskRunner 排队化 + 429 退避递增**：①AiTaskRunner（四 Runner 共享骨架）抢锁从 tryBegin 立即拒绝改 gate.awaitBegin 排队——新抽象 queuedState(id)（四子类各加 Queued 变体）、10 分钟超时走 Failed「排队等待超时」、stop 挂起期间可取消（锁无半获得）；排队/失败/取消原因同步写 DiagLog（设置页可导出，见 M3）；NoteRunnerGateTest 前两例改排队接力语义+新增排队取消例。②NotePlanner 的 plannerBackoff 传 attempt：429 退避 30→60→120s 封顶（backoffDelayMs 纯函数）。
-
-
-- 2026-10-25 **学习闭环轮：换个讲法（NoteCard）**：NoteCard 加可选参数 onReNote（默认 null 不渲染按钮，向后兼容），ReadScreen 传入时底部右对齐「没看懂？换个讲法」TextButton——点击带 ParaNoteEntity+单元成员原文进 ReNoteSheet 流式重讲（详见 M4a 最后更新；**不落库**，ParaNoteEntity/promptVersion 缓存与批量重生成链路零改动）。
-
-- 2026-10-11 **优化批次：讲解 2 路并发**——NotePlanner 串行改共享游标 worker 池×2（单元互不依赖；失败 CAS 取最小序号保"中断于第N条"语义，在途单元跑完落库；删旧插新包 withTransaction 防并发写裂）；prev/next 上下文 800→200 字（边界段最多发 3 遍，整章约 1/3 输入是重复 token）。测试：FakeChat 计数改原子（并发后真同时调用）、中断用例改按单元身份键（"context_prev":"正文0）。2 路并发下长章等待约砍半（端点限流约束下的保守值）。
+2026-12-06 · 第 1 期讲解修复与弹层打磨：`NotePlanner` 修复 `GROUP` 组后文上下文错取 `anchor.idx + 1`（改用 `unit.members.maxOf { it.idx } + 1`）；`QuickQaSheet`/`ReNoteSheet` 补显式 `×` 关闭按钮且 `ReNoteSheet` 正文升级 `MdText` 渲染；`NoteCard` 圆角统调 12dp 并对齐 16dp 水平边距。

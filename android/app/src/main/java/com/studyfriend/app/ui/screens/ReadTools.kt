@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -66,6 +67,8 @@ import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.study.ChapterAnalysisState
 import com.studyfriend.app.data.study.NoteRunState
 import com.studyfriend.app.data.study.RoughRunState
+import com.studyfriend.app.ui.theme.PaperDark
+import com.studyfriend.app.ui.theme.PaperLight
 import kotlin.math.roundToInt
 
 
@@ -642,14 +645,14 @@ private fun ToolChip(
                     tint = MaterialTheme.colorScheme.primary,
                 )
             }
+            val baseText = if (chipText != Color.Unspecified) chipText else MaterialTheme.colorScheme.onSurfaceVariant
             Text(
                 label,
                 style = MaterialTheme.typography.labelLarge,
                 color = when {
                     selected -> MaterialTheme.colorScheme.primary
-                    !enabled -> chipText.copy(alpha = 0.38f)
-                    chipText != Color.Unspecified -> chipText
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    !enabled -> baseText.copy(alpha = 0.38f)
+                    else -> baseText
                 },
             )
         }
@@ -927,8 +930,8 @@ private fun ThemeSwatch(
         ) {
             if (follow) {
                 Row(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1f).fillMaxSize().background(Color(0xFFFAF4E2)))
-                    Box(Modifier.weight(1f).fillMaxSize().background(Color(0xFF2B2926)))
+                    Box(Modifier.weight(1f).fillMaxSize().background(PaperLight))
+                    Box(Modifier.weight(1f).fillMaxSize().background(PaperDark))
                 }
             }
         }
@@ -962,16 +965,22 @@ internal fun SelectionFloatBar(
     onDismiss: () -> Unit,
 ) {
     val density = LocalDensity.current
-    val screenWpx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }.toInt()
-    val barWpx = with(density) { 356.dp.toPx() }.toInt()
+    val screenWdp = LocalConfiguration.current.screenWidthDp
+    val screenWpx = with(density) { screenWdp.dp.toPx() }.toInt()
+    val edge = with(density) { 16.dp.toPx() }.toInt()
+    val barMaxDp = (screenWdp - 32).coerceAtLeast(220).dp
+    val barWpx = minOf(
+        with(density) { 356.dp.toPx() }.toInt(),
+        (screenWpx - edge * 2).coerceAtLeast(with(density) { 220.dp.toPx() }.toInt()),
+    )
     val barHpx = with(density) { 104.dp.toPx() }.toInt()
     val gap = with(density) { 8.dp.toPx() }.toInt()
-    // 水平方向留 16dp 屏幕安全边距（实景体验轮 2026-11-21：此前钳 0~屏宽，选中屏幕左端的
-    // 文字时浮条「问含义」按钮顶死屏幕边，窄屏/全面屏手势区观感差）
-    val edge = with(density) { 16.dp.toPx() }.toInt()
+    val linePx = with(density) { 32.dp.toPx() }.toInt()
+    // 水平方向留 16dp 屏幕安全边距；上方放不下时自动翻转到选区下方，避免贴顶裁切
     val x = (anchor.x - boxOrigin.x - barWpx / 2)
         .coerceIn(edge, (screenWpx - barWpx - edge).coerceAtLeast(edge))
-    val y = (anchor.y - boxOrigin.y - barHpx - gap).coerceAtLeast(0)
+    val aboveY = anchor.y - boxOrigin.y - barHpx - gap
+    val y = if (aboveY < edge) (anchor.y - boxOrigin.y + linePx) else aboveY
     // dismissOnClickOutside 必须显式关：部分 Compose 版本非 focusable Popup 也会把浮条外
     // 的按下判成 outside → onDismissRequest 清选区，拖把手 down 一落选区就没了（模拟器实测）
     Popup(
@@ -981,6 +990,7 @@ internal fun SelectionFloatBar(
         properties = PopupProperties(dismissOnClickOutside = false),
     ) {
         Surface(
+            modifier = Modifier.widthIn(max = barMaxDp),
             shape = RoundedCornerShape(24.dp),
             shadowElevation = 8.dp,
             // 暗色主题下 surface 与页面背景同色系、阴影几乎不可见，浮条「文字叠文字」
@@ -989,7 +999,7 @@ internal fun SelectionFloatBar(
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-            // 两行：行1 问答与批注高频入口（问含义/先猜/记一笔/朗读），行2 选区调整与低频操作
+            // 两行：行1 问答与批注（问含义/先猜主色突出，记一笔/朗读用正文色区分主次），行2 选区调整与复制
             Column(
                 Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
             ) {
@@ -1010,13 +1020,13 @@ internal fun SelectionFloatBar(
                         onClick = onMemo,
                         contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
-                        Text("记一笔", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("记一笔", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
                     }
                     TextButton(
                         onClick = onSpeakFrom,
                         contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
-                        Text("朗读", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("朗读", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1024,13 +1034,13 @@ internal fun SelectionFloatBar(
                         onClick = onExpandSentence,
                         contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
-                        Text("扩句", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("扩句", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     TextButton(
                         onClick = onExpandPara,
                         contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
-                        Text("扩段", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("扩段", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     TextButton(
                         onClick = onCopy,
@@ -1039,7 +1049,7 @@ internal fun SelectionFloatBar(
                         Text("复制", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Filled.Close, contentDescription = "取消划词")
+                        Icon(Icons.Filled.Close, contentDescription = "取消划词", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

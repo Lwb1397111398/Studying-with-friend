@@ -232,18 +232,18 @@ class TtsPlayerTest {
     // ---------- 9. 暂停/恢复（第九波实景轮） ----------
 
     @Test
-    fun pause_fromSpeaking_recordsNextSentenceAndStopsEngine(): Unit = runBlocking {
+    fun pause_fromSpeaking_recordsCurrentSentenceAndStopsEngine(): Unit = runBlocking {
         val engine = FakeEngine()
         val player = TtsPlayer(engine, scope)
         player.toggle("三句话。第一句。第二句！")
         awaitState(player) { it is TtsState.Speaking }
-        engine.onSentenceCb?.invoke(1) // 已播完第 1 句（全文 3 句）
+        engine.onSentenceCb?.invoke(1) // 已播完第 0 句，正在播第 1 句（0-based）
 
         player.pause()
 
         val s = player.state.value
         assertTrue("暂停态", s is TtsState.Paused)
-        assertEquals("下一句=第 2 句（0-based）", 2, (s as TtsState.Paused).sentenceIdx)
+        assertEquals("被打断的是第 1 句，恢复应重播第 1 句（不跳过）", 1, (s as TtsState.Paused).sentenceIdx)
         assertEquals(3, s.total)
         assertTrue(engine.stopCalled)
     }
@@ -255,18 +255,18 @@ class TtsPlayerTest {
         val text = "三句话。第一句。第二句！"
         player.toggle(text)
         awaitState(player) { it is TtsState.Speaking }
-        engine.onSentenceCb?.invoke(1)
+        engine.onSentenceCb?.invoke(1) // 正在播第 1 句
         player.pause()
 
         player.resume()
         awaitState(player) { it is TtsState.Speaking }
 
-        // 引擎收到的恢复文本 = 从第 2 句「第一句。」起的子文本（分句起始偏移切分）
-        assertEquals(text.substring(splitSentenceStarts(text)[2]), engine.lastSpokenText)
-        // 全文句号口径：子文本里推进 0 句 = 全文第 2 句
-        assertEquals(TtsState.Speaking(2, 3), player.state.value)
+        // 引擎收到的恢复文本 = 从第 1 句「第一句。」起的子文本（分句起始偏移切分）
+        assertEquals(text.substring(splitSentenceStarts(text)[1]), engine.lastSpokenText)
+        // 全文句号口径：子文本里推进 0 句 = 全文第 1 句
+        assertEquals(TtsState.Speaking(1, 3), player.state.value)
         engine.onSentenceCb?.invoke(1)
-        assertEquals(TtsState.Speaking(3, 3), player.state.value)
+        assertEquals(TtsState.Speaking(2, 3), player.state.value)
         engine.onDoneCb?.invoke()
         assertEquals(TtsState.Idle, player.state.value)
     }

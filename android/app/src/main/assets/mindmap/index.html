@@ -10,14 +10,14 @@
   #map { height: 100%; width: 100%; }
   #toolbar {
     position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
-    display: flex; gap: 2px; background: rgba(28,28,34,.92); border-radius: 22px;
-    padding: 6px 8px; box-shadow: 0 4px 16px rgba(0,0,0,.3); z-index: 9999;
+    display: flex; gap: 2px; background: rgba(61,46,32,.92); border-radius: 22px;
+    padding: 6px 8px; box-shadow: 0 4px 16px rgba(0,0,0,.22); z-index: 9999;
     /* 固定定位下 shrink-to-fit 只有 left 到右缘的宽度，会过窄换行，显式给宽度 */
     width: max-content; max-width: 96vw;
     flex-wrap: wrap; justify-content: center;
   }
   #toolbar button {
-    border: none; background: transparent; color: #fff; font-size: 13px;
+    border: none; background: transparent; color: #FAF6EF; font-size: 13px;
     min-width: 38px; height: 34px; border-radius: 10px; padding: 0 4px;
     font-family: sans-serif;
   }
@@ -93,10 +93,54 @@ function scheduleSave() {
   }, 500);
 }
 
+var STUDY_LIGHT = {
+  name: 'StudyLight',
+  type: 'light',
+  palette: ['#B0713A', '#6B8F71', '#8A5426', '#9A6B53', '#56785D', '#A07C4A', '#705E4C'],
+  cssVar: Object.assign({}, ME.THEME.cssVar, {
+    '--root-color': '#FAF6EF',
+    '--root-bgcolor': '#B0713A',
+    '--root-border-color': 'rgba(138, 84, 38, 0.25)',
+    '--main-color': '#3D2E20',
+    '--main-bgcolor': '#F6F0E5',
+    '--main-bgcolor-transparent': 'rgba(246, 240, 229, 0.88)',
+    '--main-border': '1.5px solid #D8CBB8',
+    '--color': '#3D2E20',
+    '--bgcolor': '#FAF6EF',
+    '--selected': '#B0713A',
+    '--accent-color': '#B0713A',
+    '--panel-color': '#3D2E20',
+    '--panel-bgcolor': '#FBF7F0',
+    '--panel-border-color': '#D8CBB8',
+  }),
+};
+
+var STUDY_DARK = {
+  name: 'StudyDark',
+  type: 'dark',
+  palette: ['#D99A5B', '#8FB495', '#B0713A', '#C48A52', '#7EA384', '#B5A695', '#D8A48F'],
+  cssVar: Object.assign({}, ME.DARK_THEME.cssVar, {
+    '--root-color': '#1C1712',
+    '--root-bgcolor': '#D99A5B',
+    '--root-border-color': 'rgba(217, 154, 91, 0.25)',
+    '--main-color': '#EDE5D8',
+    '--main-bgcolor': '#2E2620',
+    '--main-bgcolor-transparent': 'rgba(46, 38, 32, 0.88)',
+    '--main-border': '1.5px solid #463B30',
+    '--color': '#EDE5D8',
+    '--bgcolor': '#1C1712',
+    '--selected': '#D99A5B',
+    '--accent-color': '#D99A5B',
+    '--panel-color': '#EDE5D8',
+    '--panel-bgcolor': '#382E26',
+    '--panel-border-color': '#463B30',
+  }),
+};
+
 function applyDark() {
   if (!mind) return;
   try {
-    mind.changeTheme(dark ? ME.DARK_THEME : ME.THEME, true);
+    mind.changeTheme(dark ? STUDY_DARK : STUDY_LIGHT, true);
   } catch (e) { console.error(e); }
 }
 
@@ -112,6 +156,7 @@ window.appInit = function (jsonText, darkMode) {
       el: el,
       direction: ME.SIDE,
       locale: 'zh_CN',
+      theme: dark ? STUDY_DARK : STUDY_LIGHT,
       draggable: true,
       editable: true,
       contextMenu: true,
@@ -132,7 +177,7 @@ window.appInit = function (jsonText, darkMode) {
     try { mind.install(ME.operationHistory); } catch (e) { console.log('install history fail: ' + e); }
     var err = mind.init(data);
     console.log('init result: ' + err);
-    if (dark) applyDark();
+    applyDark();
     try {
       mind.bus.addListener('operation', function () { scheduleSave(); updateButtons(); });
     } catch (e) { console.log('bus fail: ' + e); }
@@ -168,7 +213,13 @@ window.appSetData = function (jsonText) {
   } catch (e) { console.log('setData fail: ' + e); }
 };
 
+var EDIT_BT_IDS = ['btChild', 'btSibling', 'btEdit', 'btDel', 'btUp', 'btDown', 'btUndo', 'btRedo'];
+
 window.appSetEditable = function (flag) {
+  for (var i = 0; i < EDIT_BT_IDS.length; i++) {
+    var bt = document.getElementById(EDIT_BT_IDS[i]);
+    if (bt) bt.style.display = flag ? '' : 'none';
+  }
   if (!mind) return;
   try { flag ? mind.enableEdit() : mind.disableEdit(); } catch (e) {}
 };

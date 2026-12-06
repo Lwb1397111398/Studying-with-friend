@@ -10,12 +10,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -229,7 +234,7 @@ internal fun QuickQaSheet(
             // 引用块：正在问的文字
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -245,6 +250,19 @@ internal fun QuickQaSheet(
                     // v7 历史入口：本书最近 50 条问答
                     if (ctx.bookId >= 0) {
                         TextButton(onClick = { showHistory = true }) { Text("历史") }
+                    }
+                    IconButton(
+                        onClick = {
+                            job?.cancel()
+                            onDismiss()
+                        },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭",
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
@@ -406,7 +424,23 @@ internal fun QuickQaSheet(
                     .navigationBarsPadding()
                     .padding(bottom = 24.dp),
             ) {
-                Text("随手问历史", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("随手问历史", style = MaterialTheme.typography.titleMedium)
+                    IconButton(
+                        onClick = { showHistory = false },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 if (historyRows.isEmpty()) {
                     Text(

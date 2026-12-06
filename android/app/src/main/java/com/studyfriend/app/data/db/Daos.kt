@@ -335,7 +335,11 @@ interface QuizAttemptDao {
     @Query("SELECT * FROM quiz_attempts WHERE chapterId = :chapterId ORDER BY createdAt")
     fun byChapterFlow(chapterId: Long): Flow<List<QuizAttemptEntity>>
 
-    /** 总结包重生成后清空本章作答：题目身份随资产版本失效（M5 计划 §2.4 评审 P1-3） */
+    /** 总结包重生成后清空本章自测作答：只清 SUMMARY 题，保留讲解自问（NOTE）作答历史 */
+    @Query("DELETE FROM quiz_attempts WHERE chapterId = :chapterId AND source = 'SUMMARY'")
+    suspend fun deleteSummaryForChapter(chapterId: Long)
+
+    /** 整章作答清空（迁移/兼容测试用） */
     @Query("DELETE FROM quiz_attempts WHERE chapterId = :chapterId")
     suspend fun deleteForChapter(chapterId: Long)
 
@@ -413,6 +417,13 @@ interface ReviewItemDao {
     /** 单卡读取（撤销评分恢复后回读验证 + 潜在的未来单卡操作） */
     @Query("SELECT * FROM review_items WHERE id = :id")
     suspend fun byId(id: Long): ReviewItemEntity?
+
+    /** 查找本章现存活跃的章节级复习卡（重生成总结包时保留 FSRS 进度与术语卡） */
+    @Query("SELECT * FROM review_items WHERE chapterId = :chapterId AND itemType = 'CHAPTER' AND done = 0 ORDER BY id LIMIT 1")
+    suspend fun activeChapterItem(chapterId: Long): ReviewItemEntity?
+
+    @Query("UPDATE review_items SET title = :title WHERE id = :id")
+    suspend fun updateTitle(id: Long, title: String)
 
     /** 重生成总结前清掉同章全部排期行（含已完成）：唯一键含 title，章改名后 IGNORE 挡不住；走完 30 天的 done 行也无读取方，
      *  重生成即开启新一轮 1/3/7/14/30 周期（最终 QA P2-6 + 复审补充项） */

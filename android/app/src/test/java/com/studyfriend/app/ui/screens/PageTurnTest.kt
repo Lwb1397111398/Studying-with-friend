@@ -98,4 +98,22 @@ class PageTurnTest {
         val rows = (0 until 3).map { ReadRow.Para(para(it.toLong(), it, "x".repeat(100))) }
         assertTrue(PageTurn.target(rows, 99, 1, 700f, charsPerLine, lineH, gap, textW) in 0..2)
     }
+
+    @Test
+    fun forward_withExtraNoteHeight_landsEarlier() {
+        val rows = (0 until 5).map { ReadRow.Para(para(it.toLong(), it, "x".repeat(100))) }
+        // 第 0 段附带 400px 讲解卡后，第 0 段+卡已 716px ≥ budget 700px，向后翻落点应落在下标 1
+        val target = PageTurn.target(
+            rows = rows,
+            fromRows = 0,
+            dir = 1,
+            budgetPx = 700f,
+            charsPerLine = charsPerLine,
+            lineHpx = lineH,
+            gapPx = gap,
+            textW = textW,
+            extraHeightPx = { row -> if (row is ReadRow.Para && row.p.id == 0L) 400f else 0f },
+        )
+        assertEquals(1, target)
+    }
 }

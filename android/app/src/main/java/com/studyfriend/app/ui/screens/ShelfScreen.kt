@@ -447,12 +447,16 @@ private fun BookCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(0.72f)
-                .shadow(5.dp, shape, spotColor = Color.Black.copy(alpha = 0.30f))
-                .clip(shape)
-                .background(Brush.verticalGradient(listOf(top, bottom)))
-                .combinedClickable(enabled = ready, onClick = onClick, onLongClick = onLongClick),
+                .aspectRatio(0.72f),
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .shadow(5.dp, shape, spotColor = Color.Black.copy(alpha = 0.30f))
+                    .clip(shape)
+                    .background(Brush.verticalGradient(listOf(top, bottom)))
+                    .combinedClickable(enabled = ready, onClick = onClick, onLongClick = onLongClick),
+            ) {
             // 书脊：左缘向右渐隐的暗色，营造装订边的凹陷感
             Box(
                 Modifier
@@ -540,7 +544,7 @@ private fun BookCard(
                     color = Color.White.copy(alpha = 0.96f),
                     fontSize = coverFontSize,
                     fontWeight = FontWeight.SemiBold,
-                    lineHeight = 21.sp,
+                    lineHeight = (coverFontSize.value * 1.25f).sp,
                     textAlign = TextAlign.Center,
                     maxLines = 5,
                     overflow = TextOverflow.Ellipsis,
@@ -556,12 +560,24 @@ private fun BookCard(
                     )
                 }
             }
-            // 待复习角标（M6）：贴在封面右上角，像一枚小书签章
+            // 解析未完成：整面蒙层，不可点
+            if (!ready) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("导入中", color = Color.White, fontSize = 12.sp)
+                }
+            }
+        }
+            // 待复习角标（M6）：放在内层 clip(shape) 之外，避免被封面圆角裁掉一半
             if (ready && due > 0) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = 7.dp, y = (-7).dp)
+                        .offset(x = 6.dp, y = (-6).dp)
                         .size(24.dp)
                         .background(MaterialTheme.colorScheme.primary, CircleShape)
                         .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
@@ -573,17 +589,6 @@ private fun BookCard(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                }
-            }
-            // 解析未完成：整面蒙层，不可点
-            if (!ready) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.55f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("导入中", color = Color.White, fontSize = 12.sp)
                 }
             }
         }

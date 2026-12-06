@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
@@ -17,9 +18,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -27,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +47,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
@@ -401,11 +411,25 @@ internal fun FigurePreviewDialog(f: FigureEntity, filesRoot: File, onDismiss: ()
                 bitmap?.let { if (!it.isRecycled) it.recycle() } // 用完即回收（P2-1）
             }
         }
+        var scale by remember(f.id) { mutableFloatStateOf(1f) }
+        var offset by remember(f.id) { mutableStateOf(Offset.Zero) }
         Box(
             Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.92f))
-                .clickable(onClick = onDismiss),
+                .pointerInput(f.id) {
+                    detectTapGestures(
+                        onTap = { if (scale <= 1.05f) onDismiss() },
+                        onDoubleTap = {
+                            if (scale > 1.5f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.2f
+                            }
+                        },
+                    )
+                },
             contentAlignment = Alignment.Center,
         ) {
             val bmp = bitmap
@@ -415,10 +439,35 @@ internal fun FigurePreviewDialog(f: FigureEntity, filesRoot: File, onDismiss: ()
                     contentDescription = "示意图全屏预览，第${f.pageNo}页",
                     contentScale = ContentScale.Fit,
                     colorFilter = figureToneFilter(bmp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(bmp.width, bmp.height) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                                scale = nextScale
+                                offset = if (nextScale <= 1.01f) Offset.Zero else offset + pan
+                            }
+                        }
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
                 )
                 corrupt -> Text("图片已损坏", color = MaterialTheme.colorScheme.error)
                 else -> CircularProgressIndicator()
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
+                    .size(40.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = "关闭图片预览", tint = Color.White)
             }
         }
     }

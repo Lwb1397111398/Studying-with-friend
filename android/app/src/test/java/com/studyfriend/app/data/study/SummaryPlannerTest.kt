@@ -195,8 +195,60 @@ class SummaryPlannerTest {
         assertTrue(asset.summaryMd.contains("三档"))
         // 批D：本用例 seed 了错题作答（学情）→ 版本带 -s1 后缀（学情进输入）
         assertEquals(SummaryPlanner.summaryVersion(hasLearnerContext = true), asset.promptVersion)
-        assertEquals("重生成清空本章作答（题目身份随版本失效）", 0, db.quizAttemptDao().byChapter(ch).size)
-        assertEquals("IGNORE 防重复排期", 1, db.reviewItemDao().pendingByBook(1L).size)
+        assertEquals("重生成清空本章 SUMMARY 作答", 0, db.quizAttemptDao().byChapter(ch).size)
+        assertEquals("首次已有排期时不重复插入", 1, db.reviewItemDao().pendingByBook(1L).size)
+    }
+
+    @Test
+    fun regenerate_preservesNoteAttemptsTermCardsAndFsrsHistory(): Unit = runBlocking {
+        db.chapterAssetDao().upsert(
+            ChapterAssetEntity(
+                chapterId = ch, summaryMd = "旧总结", mindmapTree = "旧树", mindmapJson = null,
+                memoryMd = "旧记忆", chainMd = "旧串联", quizJson = "[]",
+                model = "old-model", promptVersion = "old-version", createdAt = 1L,
+            ),
+        )
+        db.quizAttemptDao().insert(
+            QuizAttemptEntity(chapterId = ch, qIndex = 0, answer = "总结错答", verdict = "WRONG", feedback = null, createdAt = 1L, source = "SUMMARY"),
+        )
+        db.quizAttemptDao().insert(
+            QuizAttemptEntity(chapterId = ch, qIndex = 10000, answer = "讲解自问", verdict = "WRONG", feedback = null, createdAt = 2L, source = "NOTE"),
+        )
+        val inserted = db.reviewItemDao().insertAll(
+            listOf(
+                com.studyfriend.app.data.db.ReviewItemEntity(
+                    bookId = 1L, chapterId = ch, title = "民事行为能力", intervalIdx = 12,
+                    dueAt = 9_999_999L, done = false, itemType = com.studyfriend.app.data.db.DbValues.ITEM_CHAPTER,
+                    fsrsState = com.studyfriend.app.data.db.DbValues.FSRS_STATE_REVIEW,
+                    fsrsStability = 12.5, fsrsDifficulty = 4.5, fsrsLastReviewAt = 500L,
+                ),
+                com.studyfriend.app.data.db.ReviewItemEntity(
+                    bookId = 1L, chapterId = ch, title = "善意取得", intervalIdx = 5,
+                    dueAt = 8_888_888L, done = false, itemType = com.studyfriend.app.data.db.DbValues.ITEM_TERM,
+                    fsrsState = com.studyfriend.app.data.db.DbValues.FSRS_STATE_REVIEW,
+                    fsrsStability = 5.0, fsrsDifficulty = 5.0, fsrsLastReviewAt = 500L,
+                ),
+            ),
+        )
+        db.reviewLogDao().insert(
+            com.studyfriend.app.data.db.ReviewLogEntity(
+                itemId = inserted[0], rating = 3, stateBefore = 1, stabilityBefore = 3.0,
+                difficultyBefore = 5.0, dueBefore = 100L, scheduledDays = 12.0,
+                dueAt = 9_999_999L, reviewedAt = 500L,
+            ),
+        )
+        val fake = FakeChatText()
+
+        planner(fake).run(ch)
+
+        val attempts = db.quizAttemptDao().byChapter(ch)
+        assertEquals("只剩 NOTE 作答，SUMMARY 已被清空", 1, attempts.size)
+        assertEquals("NOTE", attempts[0].source)
+        val pending = db.reviewItemDao().pendingByBook(1L)
+        assertEquals("CHAPTER 与 TERM 两卡均保留", 2, pending.size)
+        val chCard = pending.first { it.itemType == com.studyfriend.app.data.db.DbValues.ITEM_CHAPTER }
+        assertEquals("既有 FSRS stability 必须保留", 12.5, chCard.fsrsStability!!, 1e-6)
+        assertEquals("review_log 历史必须保留", 1, db.reviewLogDao().countByItem(inserted[0]))
     }
 
     // ---------- 3. 解析失败重试一次成功 ----------

@@ -10,11 +10,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -36,6 +41,7 @@ import com.studyfriend.app.data.ai.AiClient
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.PromptLoader
 import com.studyfriend.app.data.db.ParaNoteEntity
+import com.studyfriend.app.ui.components.MdText
 import com.studyfriend.app.data.study.ReNote
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -160,7 +166,26 @@ internal fun ReNoteSheet(
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp),
         ) {
-            Text("换个讲法", style = MaterialTheme.typography.titleMedium)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("换个讲法", style = MaterialTheme.typography.titleMedium)
+                IconButton(
+                    onClick = {
+                        job?.cancel()
+                        onDismiss()
+                    },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "关闭",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
             Text(
                 "「${note.title}」——同一句话，这次讲得更简单",
                 style = MaterialTheme.typography.bodySmall,
@@ -210,14 +235,13 @@ internal fun ReNoteSheet(
             }
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    (result ?: streaming ?: "搭子正在写…"),
-                    style = MaterialTheme.typography.bodyMedium,
+                MdText(
+                    md = (result ?: streaming ?: "搭子正在写…"),
                     modifier = Modifier
-                        .padding(10.dp)
+                        .padding(12.dp)
                         .verticalScroll(rememberScrollState())
                         .heightIn(max = 340.dp),
                 )

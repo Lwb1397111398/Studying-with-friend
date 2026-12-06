@@ -25,9 +25,14 @@ import androidx.compose.ui.unit.dp
  * 2026-11-15 UI 打磨轮升级：淡主色圆底图标 + 居中文案，空页面不再只是两行灰字。
  */
 @Composable
-fun EmptyState(title: String, subtitle: String, icon: ImageVector? = null) {
+fun EmptyState(
+    title: String,
+    subtitle: String,
+    icon: ImageVector? = null,
+    modifier: Modifier = Modifier.fillMaxSize(),
+) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
+        modifier = modifier.padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {

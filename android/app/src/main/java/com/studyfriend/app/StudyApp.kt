@@ -1,6 +1,7 @@
 package com.studyfriend.app
 
 import android.app.Application
+import android.os.Build
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiGate
 import com.studyfriend.app.data.ai.ResilientSecretStore
@@ -15,16 +16,30 @@ import com.studyfriend.app.data.study.OverviewRunner
 import com.studyfriend.app.data.study.RoughReadRunner
 import com.studyfriend.app.data.study.SummaryRunner
 import com.studyfriend.app.data.vision.VisionScheduler
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.File
 
 class StudyApp : Application() {
-    val database: StudyDatabase by lazy { StudyDatabase.build(this) }
+    @Volatile
+    private var dbInitialized = false
+
+    val database: StudyDatabase by lazy {
+        dbInitialized = true
+        StudyDatabase.build(this)
+    }
+
+    /** 全局未捕获协程异常处理：记诊断日志，避免后台协程异常外泄带崩应用或污染单测线程 */
+    private val appExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        com.studyfriend.app.data.DiagLog.e("AppScope", "后台协程未捕获异常", throwable)
+    }
 
     /** 应用级协程作用域：页面退出也不取消的写库/UI 外任务（标记读完等） */
-    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + appExceptionHandler)
 
     /** 全局 AI 互斥：粗读与讲解共用一把锁，任何时刻只跑一个 AI 任务（M4b §2.5） */
     val aiGate: AiGate = AiGate()
@@ -123,14 +138,23 @@ class StudyApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        if (isRobolectric) {
+            // Robolectric 测试沙盒每用例重建 Application，仅初始化日志目录，避免反复堆叠全局异常处理器链
+            com.studyfriend.app.data.DiagLog.installDir(File(filesDir, "logs"))
+            return
+        }
         // 诊断日志（数据安全轮）：崩溃捕获 + AI 任务失败原因，filesDir/logs/ 滚动 7 天；
         // 设置页「导出诊断日志」可把最近几天合并发给 AI 排障。须在任何 Runner 启动前挂好
         com.studyfriend.app.data.DiagLog.install(this)
         // 视觉后台队列断点续跑（OPT-F）：进程死亡/设备重启后，把仍有 PENDING 页的书
         // 重新挂上 WorkManager（KEEP 不打断在跑的任务；WorkManager 自身持久化是主保障）
-        appScope.launch { VisionScheduler.restorePending(database, this@StudyApp) }
+        appScope.launch {
+            runCatching { VisionScheduler.restorePending(database, this@StudyApp) }
+                .onFailure { com.studyfriend.app.data.DiagLog.e("VisionScheduler", "启动恢复视觉队列失败", it) }
+        }
         // 复习到期提醒（功能补齐轮）：按设置注册/取消每日查询任务（默认开；关 = 取消注册）。
-        // runCatching：WorkManager 未初始化的环境（Robolectric 测试沙盒）静默跳过，不拦启动
+        // runCatching：WorkManager 未初始化的环境静默跳过，不拦启动
         appScope.launch {
             runCatching {
                 if (settingsRepo.reviewReminderEnabled()) {
@@ -140,5 +164,13 @@ class StudyApp : Application() {
                 }
             }
         }
+    }
+
+    override fun onTerminate() {
+        appScope.cancel()
+        if (dbInitialized) {
+            runCatching { database.close() }
+        }
+        super.onTerminate()
     }
 }

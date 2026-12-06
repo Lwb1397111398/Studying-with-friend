@@ -10,7 +10,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -91,6 +94,8 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
                 .align(Alignment.TopCenter)
                 .widthIn(max = 720.dp)
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -205,7 +210,7 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
                             )
                             Text("提取 PDF ${p.first}/${p.second} 页", style = MaterialTheme.typography.bodySmall)
                         } else {
-                            CircularProgressIndicator(Modifier.height(16.dp))
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                             Text(phase ?: "", style = MaterialTheme.typography.bodySmall)
                         }
                         TextButton(onClick = { vm.cancelImport() }) { Text("取消") }

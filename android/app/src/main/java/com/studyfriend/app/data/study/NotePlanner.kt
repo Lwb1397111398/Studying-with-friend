@@ -197,7 +197,8 @@ class NotePlanner(
         val anchor = unit.anchor
         val texts = unit.textsForPrompt()
         val prev = paragraphs.firstOrNull { it.idx == anchor.idx - 1 }
-        val next = paragraphs.firstOrNull { it.idx == anchor.idx + 1 }
+        val lastIdx = unit.members.maxOf { it.idx }
+        val next = paragraphs.firstOrNull { it.idx == lastIdx + 1 }
         val why = unit.members.mapNotNull { it.why?.trim() }.filter { it.isNotEmpty() }.joinToString("；")
         // 批D学情：单元成员段命中的读者批注（≤10 条 × 60 字）——AI 讲「这一段」时知道
         // 读者在哪卡过、自己写过什么

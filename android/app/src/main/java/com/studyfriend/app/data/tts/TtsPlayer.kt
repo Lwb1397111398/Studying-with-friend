@@ -205,8 +205,9 @@ class TtsPlayer(
         runCatching { (activeEngine ?: systemEngine).stop() }
             .onFailure { DiagLog.e("Tts", "pause 时引擎 stop 异常", it) }
         val total = (s as? TtsState.Speaking)?.total ?: splitSentences(lastToggleText.orEmpty()).size
-        val next = if (s is TtsState.Speaking) s.sentenceIdx + 1 else 0
-        _state.value = TtsState.Paused(sentenceIdx = next, total = total)
+        // 三大引擎均在播完第 i 句后才上报 onSentence(i + 1)，故 Speaking.sentenceIdx 即当前被打断的未播完句，恢复应重播本句
+        val resumeIdx = if (s is TtsState.Speaking) s.sentenceIdx.coerceIn(0, (total - 1).coerceAtLeast(0)) else 0
+        _state.value = TtsState.Paused(sentenceIdx = resumeIdx, total = total)
     }
 
     /** 恢复：从暂停句起继续播；没暂停现场（Idle/Error/未播过）就不动 */

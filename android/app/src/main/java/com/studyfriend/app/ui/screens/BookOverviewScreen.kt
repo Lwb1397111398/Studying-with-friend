@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -25,11 +26,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import com.studyfriend.app.ui.components.SegmentedTabs
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -150,15 +150,17 @@ fun BookOverviewScreen(
             }
             when {
                 payload != null -> {
-                    TabRow(selectedTabIndex = tab) {
-                        listOf("总览", "总导图", "主线").forEachIndexed { i, t ->
-                            Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) })
-                        }
-                    }
+                    SegmentedTabs(titles = listOf("总览", "总导图", "主线"), selectedIndex = tab, onSelect = { tab = it })
                     when (tab) {
-                        0 -> MdText(payload.overviewMd, Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
+                        0 -> MdText(
+                            payload.overviewMd,
+                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                        )
                         1 -> OverviewMindmapPane(payload.treeText, bookTitle, bookId, onOpenChapter, Modifier.fillMaxSize())
-                        else -> MdText(payload.mainlineMd, Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
+                        else -> MdText(
+                            payload.mainlineMd,
+                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                        )
                     }
                 }
                 !overviewLoaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -282,8 +284,10 @@ private fun OverviewMindmapPane(
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
         val bytes = pendingPng
         if (uri != null && bytes != null) {
-            runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } }
-                .onFailure { Log.w("OverviewMindmapPane", "导出 PNG 失败", it) }
+            val ok = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            }.onFailure { Log.w("OverviewMindmapPane", "导出 PNG 失败", it) }.isSuccess
+            Toast.makeText(context, if (ok) "导图已保存" else "导出失败", Toast.LENGTH_SHORT).show()
         }
         pendingPng = null
     }

@@ -122,11 +122,18 @@ class M6ReviewUiSmokeTest {
     /** 把目标滚进视口（Robolectric 320×470 小视口：统计卡+热力图堆叠后列表区只剩几十 px，
      *  懒列表屏外内容不进语义树——M4b 总览决策 9 同款先例，断言/点击屏外节点前先滚） */
     private fun scrollTo(text: String, substring: Boolean = false) {
-        // Room Flow 首发射前列表是空态（无滚动容器），先等滚动容器出现再滚
+        // 统一单 LazyColumn 后滚动容器首帧即存在，Async Room/produceState 加载期间需轮询等待目标入树
         compose.waitUntil(5_000) {
-            compose.onAllNodes(hasVerticalScrollAction()).fetchSemanticsNodes().isNotEmpty()
+            if (compose.onAllNodes(hasVerticalScrollAction()).fetchSemanticsNodes().isEmpty()) {
+                return@waitUntil false
+            }
+            try {
+                compose.onNode(hasVerticalScrollAction()).performScrollToNode(hasText(text, substring = substring))
+                true
+            } catch (_: AssertionError) {
+                false
+            }
         }
-        compose.onNode(hasVerticalScrollAction()).performScrollToNode(hasText(text, substring = substring))
     }
 
     /** 只匹配带纵向滚动轴的容器（抄 M4aUiSmokeTest 同名匹配器） */

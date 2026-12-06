@@ -7,22 +7,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -157,8 +160,8 @@ fun SettingsScreen(
             // 朗读：语速 + 引擎 + 离线模型管理（同一件事的三面，收进一张卡）
             SectionCard {
                 Text("朗读", style = MaterialTheme.typography.labelLarge)
-                // 朗读语速（功能补齐轮正文听书）：阅读页「朗读」与本机朗读共用；拖完落库
-                var rateDragging by remember { mutableStateOf(vm.ttsRate) }
+                // 朗读语速（功能补齐轮正文听书）：阅读页「朗读」与本机朗读共用；带 vm.ttsRate key 避免异步读库完成后仍卡在 1.0
+                var rateDragging by remember(vm.ttsRate) { mutableStateOf(vm.ttsRate) }
                 Slider(
                     value = rateDragging,
                     onValueChange = { rateDragging = (it * 10).toInt() / 10f },
@@ -269,13 +272,21 @@ fun SettingsScreen(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { vm.changeDailyGoal(vm.dailyGoal - 5) }) { Text("−") }
+                        OutlinedButton(
+                            onClick = { vm.changeDailyGoal(vm.dailyGoal - 5) },
+                            modifier = Modifier.size(36.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text("−") }
                         Text(
                             "${vm.dailyGoal} 分钟",
                             style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.padding(horizontal = 14.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp),
                         )
-                        OutlinedButton(onClick = { vm.changeDailyGoal(vm.dailyGoal + 5) }) { Text("+") }
+                        OutlinedButton(
+                            onClick = { vm.changeDailyGoal(vm.dailyGoal + 5) },
+                            modifier = Modifier.size(36.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text("+") }
                     }
                 }
             }
@@ -394,8 +405,14 @@ private fun BackupSection(vm: SettingsViewModel) {
                 )
             },
             confirmButton = {
-                Button(onClick = { vm.confirmRestore() }) {
-                    Text("覆盖并恢复", color = MaterialTheme.colorScheme.error)
+                Button(
+                    onClick = { vm.confirmRestore() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("覆盖并恢复")
                 }
             },
             dismissButton = {

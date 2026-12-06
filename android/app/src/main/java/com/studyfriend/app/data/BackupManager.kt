@@ -374,13 +374,15 @@ private data class BackupQuizAttempt(
     val verdict: String,
     val feedback: String? = null,
     val createdAt: Long,
+    /** 旧版备份缺省回退 SUMMARY；保留 NOTE 讲解自问作答身份 */
+    val source: String = "SUMMARY",
 )
 
 private fun QuizAttemptEntity.toBackup() =
-    BackupQuizAttempt(id, chapterId, qIndex, answer, verdict, feedback, createdAt)
+    BackupQuizAttempt(id, chapterId, qIndex, answer, verdict, feedback, createdAt, source)
 
 private fun BackupQuizAttempt.toEntity() =
-    QuizAttemptEntity(id, chapterId, qIndex, answer, verdict, feedback, createdAt)
+    QuizAttemptEntity(id, chapterId, qIndex, answer, verdict, feedback, createdAt, source)
 
 @Serializable
 private data class BackupReviewItem(

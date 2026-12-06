@@ -1,14 +1,21 @@
 package com.studyfriend.app.ui.nav
 
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -16,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -106,11 +114,16 @@ fun AppNav() {
     val updateVm: UpdateViewModel = viewModel()
     LaunchedEffect(Unit) { updateVm.autoCheckIfNeeded() }
 
+    val isRootTab = currentRoute in tabs.map { it.route }
     Scaffold(
+        contentWindowInsets = if (isRootTab) ScaffoldDefaults.contentWindowInsets else WindowInsets(0, 0, 0, 0),
         bottomBar = {
             // 导入/确认目录是子流程，不显示底部导航
-            if (currentRoute in tabs.map { it.route }) {
-                NavigationBar {
+            if (isRootTab) {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 0.dp,
+                ) {
                     tabs.forEach { tab ->
                         NavigationBarItem(
                             selected = currentRoute == tab.route,
@@ -133,7 +146,11 @@ fun AppNav() {
         NavHost(
             navController = navController,
             startDestination = Routes.SHELF,
-            modifier = Modifier.padding(padding),
+            modifier = Modifier.padding(padding).consumeWindowInsets(padding),
+            enterTransition = { fadeIn(tween(200)) },
+            exitTransition = { fadeOut(tween(180)) },
+            popEnterTransition = { fadeIn(tween(200)) },
+            popExitTransition = { fadeOut(tween(180)) },
         ) {
             composable(Routes.SHELF) {
                 ShelfScreen(
@@ -242,9 +259,13 @@ fun AppNav() {
                     // 一章到底轮（2026-11-29）：导图 chip 直达总结包导图页签
                     onOpenSummaryMindmap = { navController.navigate(Routes.summary(chapterId, tab = "mindmap")) },
                     onOpenChapter = { target, pid ->
-                        // paraId=-1 = 箭头/章尾卡/抽屉跳章：fresh 落章头；带段锚（书签/批注）照旧定位
-                        navController.navigate(Routes.read(target, paraId = pid, fresh = pid < 0))
+                        // paraId=-1 = 箭头/章尾卡/抽屉跳章：fresh 落章头；带段锚（书签/批注）照旧定位；弹出旧阅读页避免栈堆积
+                        navController.navigate(Routes.read(target, paraId = pid, fresh = pid < 0)) {
+                            popUpTo(Routes.READ) { inclusive = true }
+                        }
                     },
+                    onOpenSearch = { bid -> navController.navigate(Routes.search(bid)) },
+                    onOpenBookDetail = { bid -> navController.navigate(Routes.book(bid)) },
                 )
             }
             composable(

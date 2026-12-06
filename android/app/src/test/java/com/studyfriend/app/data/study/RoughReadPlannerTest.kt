@@ -491,4 +491,25 @@ class RoughReadPlannerTest {
         assertEquals("纯 TOC 章不应发任何块请求", callsBefore, fake.blockCalls)
         db.close()
     }
+
+    @Test
+    fun toleratedMissingMark_writesSkipSoRerunHitsCache() = runBlocking {
+        val db = db()
+        val chapterId = seedChapter(db, paras = 5, textLen = 60)
+        val fake = FakeChat()
+        // 5 段里漏标第 4 段（20% <= 30% 容忍阈值），第 4 段应补写 SKIP，重跑零调用
+        fake.onBlock = { _, _ -> fullPlan(listOf(0, 1, 2, 3)) }
+
+        val first = plannerWithKey(db, fake).run(chapterId)
+        assertNull(first.interruptedAtBlock)
+        assertEquals(1, fake.blockCalls)
+        val paras = db.paragraphDao().byChapter(chapterId)
+        assertEquals("缺标段应显式落 SKIP 而非 NONE", "SKIP", paras[4].aiAction)
+
+        val secondCallsBefore = fake.blockCalls
+        val second = plannerWithKey(db, fake).run(chapterId, force = false)
+        assertEquals("二次重跑应命中全标缓存零调用", secondCallsBefore, fake.blockCalls)
+        assertEquals(1, second.doneBlocks)
+        db.close()
+    }
 }

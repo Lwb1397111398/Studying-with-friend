@@ -18,9 +18,9 @@ val ReadingTypography = Typography(
         lineHeight = 30.sp,
     ),
     titleLarge = TextStyle(
-        fontWeight = FontWeight.Bold,
-        fontSize = 22.sp,
-        lineHeight = 30.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 28.sp,
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,

@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -63,6 +65,8 @@ internal fun ReadTocSheet(
     onOpenMemo: (ParaMemoWithChapter) -> Unit,
     onDeleteMemo: (ParaMemoWithChapter) -> Unit,
     onDismiss: () -> Unit,
+    onOpenSearch: (() -> Unit)? = null,
+    onOpenBookDetail: (() -> Unit)? = null,
 ) {
     // 下半区视图：0=书签，1=批注，2=存疑（第七波待弄懂清单）
     var memoTab by rememberSaveable { mutableStateOf(0) }
@@ -81,6 +85,8 @@ internal fun ReadTocSheet(
             onOpenMemo = onOpenMemo,
             onDeleteMemo = onDeleteMemo,
             onDismiss = onDismiss,
+            onOpenSearch = onOpenSearch,
+            onOpenBookDetail = onOpenBookDetail,
         )
     }
 }
@@ -103,6 +109,8 @@ internal fun ReadTocSheetContent(
     onDeleteMemo: (ParaMemoWithChapter) -> Unit,
     // 显式关闭按钮（第八波）：sheet 壳传入；带缺省空实现——测试直渲染本函数零改动
     onDismiss: () -> Unit = {},
+    onOpenSearch: (() -> Unit)? = null,
+    onOpenBookDetail: (() -> Unit)? = null,
 ) {
     val noteMemos = memos.filter { it.memo.kind != ParaMemoEntity.KIND_DOUBT }
     val doubtMemos = memos.filter { it.memo.kind == ParaMemoEntity.KIND_DOUBT }
@@ -133,6 +141,37 @@ internal fun ReadTocSheetContent(
                     contentDescription = "关闭",
                     modifier = Modifier.size(22.dp),
                 )
+            }
+        }
+        if (onOpenSearch != null || onOpenBookDetail != null) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                onOpenSearch?.let { act ->
+                    OutlinedButton(
+                        onClick = act,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text("全书搜索", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                onOpenBookDetail?.let { act ->
+                    OutlinedButton(
+                        onClick = act,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.List, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text("章节详情", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
         }
             LazyColumn(

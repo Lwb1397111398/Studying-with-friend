@@ -404,4 +404,26 @@ class NotePlannerTest {
         assertEquals("other-model", notes[0].model)
         db.close()
     }
+
+    @Test
+    fun groupUnit_contextNextUsesParagraphAfterGroupEnd() = runBlocking {
+        val db = db()
+        val ch = seed(
+            db,
+            listOf(
+                Triple(0, "SKIP", null),
+                Triple(1, "GROUP", 1L),
+                Triple(2, "GROUP", 1L),
+                Triple(3, "SKIP", null),
+            ),
+        )
+        val fake = FakeChat().apply { onNote = { _, _ -> noteTagged() } }
+
+        planner(db, fake).run(ch)
+
+        val userMsg = fake.requests.single().messages.last { it.role == "user" }.content
+        assertTrue("GROUP 单元 context_next 应取组末后一段正文3，实际：$userMsg", userMsg.contains("\"context_next\":\"正文3"))
+        assertFalse("GROUP 单元 context_next 不得错取组内第二段正文2", userMsg.contains("\"context_next\":\"正文2"))
+        db.close()
+    }
 }

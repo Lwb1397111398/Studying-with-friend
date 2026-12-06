@@ -79,6 +79,9 @@ class BackupManagerTest {
         db.quizAttemptDao().insert(
             QuizAttemptEntity(chapterId = chIds[0], qIndex = 0, answer = "答", verdict = "WRONG", feedback = "再想", createdAt = 12L),
         )
+        db.quizAttemptDao().insert(
+            QuizAttemptEntity(chapterId = chIds[0], qIndex = 10000, answer = "自问作答", verdict = "WRONG", feedback = null, createdAt = 13L, source = "NOTE"),
+        )
         db.reviewItemDao().insertAll(
             listOf(ReviewItemEntity(bookId = bookId, chapterId = chIds[0], title = "第0章", intervalIdx = 0, dueAt = 99L)),
         )
@@ -127,7 +130,7 @@ class BackupManagerTest {
             assertEquals(2, summary.paragraphs)
             assertEquals(1, summary.paraNotes)
             assertEquals(1, summary.chapterAssets)
-            assertEquals(1, summary.quizAttempts)
+            assertEquals(2, summary.quizAttempts)
             assertEquals(1, summary.reviewItems)
             assertEquals(1, summary.bookmarks)
             assertEquals(1, summary.qaHistory)
@@ -176,7 +179,14 @@ class BackupManagerTest {
             assertEquals(1, paras[0].pageNo)
             assertEquals(1, db.backupDao().allParaNotes().size)
             assertEquals(1, db.backupDao().allChapterAssets().size)
-            assertEquals(1, db.backupDao().allQuizAttempts().size)
+            val restoredAttempts = db.backupDao().allQuizAttempts()
+            assertEquals(2, restoredAttempts.size)
+            assertTrue("NOTE 作答身份应随备份保留", restoredAttempts.any { it.qIndex == 10000 && it.source == "NOTE" })
+            assertTrue("SUMMARY 作答身份应保留", restoredAttempts.any { it.qIndex == 0 && it.source == "SUMMARY" })
+            // 兼容旧版无 source 字段的备份 JSON：反序列化默认回退 SUMMARY
+            val legacyJson = bytes.decodeToString().replace(",\"source\":\"NOTE\"", "").replace(",\"source\":\"SUMMARY\"", "")
+            m.restoreFrom(ByteArrayInputStream(legacyJson.encodeToByteArray()))
+            assertTrue("旧备份缺 source 字段应默认恢复为 SUMMARY", db.backupDao().allQuizAttempts().all { it.source == "SUMMARY" })
             assertEquals(1, db.backupDao().allReviewItems().size)
             assertEquals(1, db.backupDao().allBookmarks().size)
             assertEquals(1, db.backupDao().allQaHistory().size)

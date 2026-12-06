@@ -72,4 +72,27 @@ class MdTextTest {
         val bold = s.getStringAnnotations("b", 0, s.length)
         assertEquals(1, bold.size)
     }
+
+    @Test
+    fun parse_orderedAndQuoteBlocks() {
+        val blocks = parseMdBlocks("1. 要件一\n2. 要件二\n> 法条原文节选")
+        assertEquals(3, blocks.size)
+        assertEquals(MdBlock.Ordered("1.", "要点一".replace("点", "件")), blocks[0])
+        assertEquals(MdBlock.Ordered("2.", "要件二"), blocks[1])
+        assertEquals(MdBlock.Quote("法条原文节选"), blocks[2])
+    }
+
+    @Test
+    fun inline_italicAndMixedSpansWithoutBreakingBold() {
+        val s = buildInline("**粗**与*斜体*及*单*结尾")
+        assertEquals("粗与斜体及单结尾", s.text)
+        assertEquals(1, s.getStringAnnotations("b", 0, s.length).size)
+        val italics = s.getStringAnnotations("i", 0, s.length)
+        assertEquals(2, italics.size)
+        assertEquals("斜体", italics[0].item)
+        assertEquals("单", italics[1].item)
+        // 未闭合单星保持原文不误判
+        assertEquals("a *b", buildInline("a *b").text)
+        assertTrue(buildInline("a *b").getStringAnnotations("i", 0, 4).isEmpty())
+    }
 }

@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -23,6 +25,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -413,14 +416,28 @@ private fun EditorDialog(vm: ModelsViewModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .imePadding()
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    if (ed.isNew) "新建档案" else "编辑档案",
-                    style = MaterialTheme.typography.titleLarge,
-                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (ed.isNew) "新建档案" else "编辑档案",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    IconButton(
+                        onClick = { vm.closeEditor() },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = "关闭")
+                    }
+                }
                 ModelInput(
                         value = ed.name,
                         onValueChange = { v -> vm.updateEditor { it.copy(name = v) } },
@@ -579,6 +596,7 @@ private fun RolePickerDialog(vm: ModelsViewModel) {
                         title = noneOptionLabel,
                         subtitle = when (role) {
                             LlmRole.NOTE -> "讲解跑在主力档案上"
+                            LlmRole.VISION2 -> "主视觉失败时不切换备用模型"
                             else -> "视觉跑在主力档案上（主力模型需带视觉）"
                         },
                         selected = currentId.isBlank(),
