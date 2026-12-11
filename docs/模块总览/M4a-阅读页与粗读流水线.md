@@ -157,4 +157,4 @@ test/.../FingerTraceGateTest.kt    8 例（指读闸门：点按低于阈值不�
 
 ## 最后更新
 
-2026-12-11 · 第 3 期打通阅读存疑与全要素检索：① `MemoDraftDialog` 支持存疑填写疑问、`ReadTocSheet`/`ReadScreen` 接入 `DoubtBatchDialog` 一键集中问 AI 与已弄懂销账；② `QuickQa` 注入书名/作者/已有讲解与居中截断，`qa_history` 补存 `quote`/`myGuess` 并修追问记忆；③ `SearchScreen` 升级支持全要素 FTS4 搜索、法条案例索引（`LegalIndex`）与跨书同词对照（`TermComparison`）；④ 粗读与随手问按 `books.subject` 切换法学/社科/理工提示词。
+2026-12-11 · 第 3 期打通阅读存疑与全要素检索：① `MemoDraftDialog` 支持存疑填写疑问、`ReadTocSheet`/`ReadScreen` 接入 `DoubtBatchDialog` 一键集中问 AI 与已弄懂销账（普通批注沿用 `「quote」text` 紧凑展示，存疑单独分行展示疑问与 AI 解答）；② `QuickQa` 注入书名/作者/已有讲解与居中截断，`qa_history` 补存 `quote`/`myGuess` 并修追问记忆；③ `SearchScreen` 升级支持全要素 FTS4 搜索、法条案例索引（`LegalIndex`）与跨书同词对照（`TermComparison`）；④ 粗读与随手问按 `books.subject` 切换法学/社科/理工提示词。
