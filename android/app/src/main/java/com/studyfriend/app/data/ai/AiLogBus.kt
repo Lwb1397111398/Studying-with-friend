@@ -7,9 +7,9 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /** 一条 AI 调用日志的生命阶段 */
 enum class AiLogState {
-    /** 已领任务、还在 RPM 限流窗口排队（AiRateLimiter.acquire 挂起中） */
+    /** 已记任务、请求尚未发出（begin 与 streaming 之间的瞬态；全局 RPM 限流已移除） */
     QUEUED,
-    /** 名额已领到、请求已发出；出字后实时追加 */
+    /** 请求已发出；出字后实时追加 */
     STREAMING,
     /** 正常完成 */
     DONE,
@@ -49,7 +49,7 @@ data class AiLogSession(
 /**
  * AI 运行日志中枢（2026-11-28）：老板诉求「以前完全不知道 AI 有没有运转、速度如何」——
  * 埋点收口在 AiClient.chat（所有 AI 请求的唯一入口），这里只做内存态记录与快照发布：
- * begin（排队）→ streaming（连接/出字）→ finish（完成/失败）或 cancel（取消）。
+ * begin（建记录）→ streaming（连接/出字）→ finish（完成/失败）或 cancel（取消）。
  *
  * UI 从 [snapshots] collectAsState 实时刷新；设置页入口卡用同一份数据显示进行中数量。
  * 完成时顺手写一行 DiagLog（导出诊断日志能带每次调用的耗时与字数，排障有据）。
@@ -69,7 +69,7 @@ object AiLogBus {
 
     private var nextId = 1L
 
-    /** 记一条新调用（QUEUED 态，排队可见）；返回 id 供后续 delta/finish */
+    /** 记一条新调用（QUEUED 瞬态）；返回 id 供后续 delta/finish */
     fun begin(source: String, model: String): Long = synchronized(lock) {
         val id = nextId++
         sessions.add(
@@ -84,7 +84,7 @@ object AiLogBus {
         id
     }
 
-    /** RPM 名额领到、开始连接 */
+    /** 请求已发出、开始连接 */
     fun streaming(id: Long) = update(id) {
         it.copy(state = AiLogState.STREAMING, connectMs = System.currentTimeMillis())
     }

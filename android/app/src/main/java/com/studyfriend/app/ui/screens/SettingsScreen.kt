@@ -277,7 +277,7 @@ fun SettingsScreen(
                             "全书一键分析、一章到底、单章讲解里同时跑几路 AI 请求。能并发的" +
                                 "（章与章、讲解单元、粗读块）按这个数来，只能串行的（一章内" +
                                 "粗读→讲解→总结、收尾全书总览）仍一步步来。调高更快，但更" +
-                                "容易撞服务商限流（每分钟请求数另有一道全局上限）。1 = 全部" +
+                                "容易撞服务商限流（撞到会自动退避重试，不会算失败）。1 = 全部" +
                                 "排队一个个跑。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

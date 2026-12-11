@@ -24,14 +24,20 @@ class MiniResponse(private val raw: OutputStream) {
         raw.flush()
     }
 
-    /** SSE：每块包成 data: 行（引号/反斜杠转义），最后 [DONE]；不关流由 server 统一关闭 */
-    fun sse(chunks: List<String>) {
+    /** SSE：每块包成 data: 行（引号/反斜杠转义）；[done]=是否补 [DONE]（错测中转不发 [DONE] 的兼容模式） */
+    fun sse(chunks: List<String>, done: Boolean = true) {
         raw.write("HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n".toByteArray())
         chunks.forEach { chunk ->
             val esc = chunk.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
             raw.write("data: {\"choices\":[{\"delta\":{\"content\":\"$esc\"}}]}\n\n".toByteArray())
         }
-        raw.write("data: [DONE]\n\n".toByteArray())
+        if (done) raw.write("data: [DONE]\n\n".toByteArray())
+        raw.flush()
+    }
+
+    /** 200 头之后一个字节都不发就关连接：模拟「服务端 200 后立刻断流」（网关抖动/中间设备掐连接） */
+    fun eofWithoutData() {
+        raw.write("HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n".toByteArray())
         raw.flush()
     }
 }

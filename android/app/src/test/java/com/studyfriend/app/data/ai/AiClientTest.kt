@@ -186,6 +186,43 @@ class AiClientTest {
         }
     }
 
+    // ---- 断流检测（2026-12-11）：EOF 不能一律当成功 ----
+
+    @Test
+    fun chat_serverClosesWithNoData_throwsInsteadOfEmptySuccess() {
+        // 服务端 200 之后一个字节都不发就关连接（网关抖动/中间设备掐连接）：
+        // 旧实现当成功返回 ""，现在必须抛可重试的断流异常，并进 AI 运行日志的 ERROR 态
+        val server = MiniHttpServer { _, _, _, resp -> resp.eofWithoutData() }
+        try {
+            AiLogBus.clear()
+            val e = runBlocking {
+                try {
+                    AiClient.chat(request(server.baseUrl)) {}
+                    null
+                } catch (ex: AiException) {
+                    ex
+                }
+            }
+            assertNotNull("空流应抛 AiException", e)
+            assertTrue("文案应说明断流：${e!!.message}", e.message!!.contains("中断"))
+            assertEquals(AiLogState.ERROR, AiLogBus.snapshots.value[0].state)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun chat_withoutDoneTag_stillReturnsText_compatMode() {
+        // 部分中转不发 [DONE] 直接 EOF：合法，按正常结束处理（只是进程内记一次 DiagLog 警告）
+        val server = MiniHttpServer { _, _, _, resp -> resp.sse(listOf("你", "好"), done = false) }
+        try {
+            val full = runBlocking { AiClient.chat(request(server.baseUrl)) {} }
+            assertEquals("你好", full)
+        } finally {
+            server.stop()
+        }
+    }
+
     // ---- AI 运行日志埋点（2026-11-28）：chat 全链路应落 AiLogBus 记录 ----
 
     @Test

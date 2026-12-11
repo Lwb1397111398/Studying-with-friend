@@ -181,7 +181,7 @@ private fun AiLogCard(s: AiLogSession, nowMs: Long) {
 @Composable
 private fun StateBadge(state: AiLogState) {
     val (label, color) = when (state) {
-        AiLogState.QUEUED -> "排队中" to MaterialTheme.colorScheme.tertiary
+        AiLogState.QUEUED -> "已提交" to MaterialTheme.colorScheme.tertiary
         AiLogState.STREAMING -> "输出中" to MaterialTheme.colorScheme.primary
         AiLogState.DONE -> "完成" to MaterialTheme.colorScheme.primary
         AiLogState.ERROR -> "失败" to MaterialTheme.colorScheme.error
@@ -197,10 +197,10 @@ private fun StateBadge(state: AiLogState) {
     }
 }
 
-/** 统计行：按状态给不同口径——排队中看排队时长，输出中看实时速度，终态看均速/首字 */
+/** 统计行：按状态给不同口径——已提交看等待时长，输出中看实时速度，终态看均速/首字 */
 private fun statsLine(s: AiLogSession, nowMs: Long): String = when (s.state) {
     AiLogState.QUEUED ->
-        "已排队 ${AiLogBus.fmtSec((nowMs - s.startMs) / 1000.0)}（限流窗口排队，满 15 次/分钟自动放行）"
+        "已提交，等待发出 ${AiLogBus.fmtSec((nowMs - s.startMs) / 1000.0)}"
     AiLogState.STREAMING -> {
         val parts = mutableListOf<String>()
         val first = s.firstDeltaMs

@@ -82,7 +82,9 @@ class CompactBreakpointUiTest {
     }
 
     private fun awaitText(text: String) {
-        compose.waitUntil(5_000) {
+        // 10s：Robolectric 全量连跑时机器负载高，异步 DB 首帧偶尔超过 5s（单跑稳定 <1s）。
+        // 放宽等待上限只影响「失败判定要等多久」，断言语义不变。
+        compose.waitUntil(10_000) {
             compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
         }
     }
@@ -176,7 +178,9 @@ class ExpandedBreakpointUiTest {
     }
 
     private fun awaitText(text: String) {
-        compose.waitUntil(5_000) {
+        // 10s：Robolectric 全量连跑时机器负载高，异步 DB 首帧偶尔超过 5s（单跑稳定 <1s）。
+        // 放宽等待上限只影响「失败判定要等多久」，断言语义不变。
+        compose.waitUntil(10_000) {
             compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
         }
     }

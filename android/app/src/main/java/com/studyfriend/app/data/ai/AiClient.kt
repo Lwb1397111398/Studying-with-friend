@@ -1,5 +1,6 @@
 package com.studyfriend.app.data.ai
 
+import com.studyfriend.app.data.DiagLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,6 +73,12 @@ object AiClient {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    private const val TAG_STREAM = "AiStream"
+
+    /** 进程内只警告一次「流没收到 [DONE]」：多数中转都不发，逐次记录会把诊断日志刷成噪音 */
+    @Volatile
+    private var warnedNoDone = false
+
     /**
      * 共享 HTTP 客户端（2026-11-28 首字提速）：旧实现 HttpURLConnection 每次调用后
      * disconnect()，连接从不复用——「一键分析」逐章连环调用时每章都重付 DNS+TCP+TLS
@@ -85,11 +92,11 @@ object AiClient {
         .build()
 
     /**
-     * 全局 RPM 限流（第九波实景轮）：所有 chat 请求（含 chatJson 各档与视觉转写，全部
-     * 收口到本函数）先领名额——滑动窗口每分钟上限见 AiRateLimiter 默认值，满了自动排队，
-     * 防批量链路一分钟内打爆免费额度（撞 429 后退避重试反而更费）。
+     * 全局限速：**已移除**（2026-12-11 老板拍板「这个限度直接删去」）。
+     * 旧实现是滑动窗口每分钟 15 次（AiRateLimiter），批量链路满了自动排队。删掉之后
+     * 请求节奏完全由设置页「AI 最大并发」决定（同时在途上限），撞 429 时靠各 Planner
+     * 的块级/单元级退避重试兜底——要不要慢一点由服务商自己回话，不再由本机预设。
      */
-    private val rpmLimiter = AiRateLimiter()
 
     /** 中转站用户常粘贴全路径或尾斜杠：trim → 去尾 / → 不是 completions 结尾就拼上 */
     fun normalizeChatUrl(raw: String): String =
@@ -166,15 +173,8 @@ object AiClient {
         raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it in 0.0..1.0 } ?: fallback
 
     suspend fun chat(req: ChatRequest, onDelta: (String) -> Unit = {}): String {
-        // AI 运行日志（2026-11-28）：begin 在限流前——RPM 排队时长老板也看得见；acquire
-        // 中被取消要回收日志（cancel），不能留一条永远 QUEUED 的僵尸记录
+        // AI 运行日志（2026-11-28）：begin 即开始记，streaming 紧跟其后（限流已移除，无排队段）
         val logId = AiLogBus.begin(req.source, req.model)
-        try {
-            rpmLimiter.acquire()
-        } catch (e: CancellationException) {
-            AiLogBus.cancel(logId)
-            throw e
-        }
         AiLogBus.streaming(logId)
         return withContext(Dispatchers.IO) {
             val url = normalizeChatUrl(req.baseUrl).toHttpUrlOrNull()
@@ -225,12 +225,23 @@ object AiClient {
                         req.onThink?.invoke(t)
                     }
                     val full = StringBuilder()
+                    // 断流检测（2026-12-11 老板问「多并发时没回/断流会不会自动断开」）：
+                    // SSE 读到 EOF 有两种含义——正常结束（发了 [DONE]）或连接被中途掐断。
+                    // 一个 data 行都没收到 = 服务端 200 后立刻断（网关抖动/中间设备掐连接），
+                    // 旧实现会当成功返回空串，上层只能靠「解析失败」间接兜；现在直接抛可重试
+                    // 异常，中断原因进 AI 运行日志与结果行。
+                    var sawAnyData = false
+                    var sawDone = false
                     r.body?.charStream()?.buffered()?.useLines { lines ->
                         for (line in lines) {
                             coroutineContext.ensureActive()
                             if (!line.startsWith("data:")) continue
+                            sawAnyData = true
                             val data = line.removePrefix("data:").trim()
-                            if (data == "[DONE]") break
+                            if (data == "[DONE]") {
+                                sawDone = true
+                                break
+                            }
                             val delta = extractDelta(data)
                             if (delta.isNotEmpty()) {
                                 val visible = think.feed(delta)
@@ -241,6 +252,14 @@ object AiClient {
                                 }
                             }
                         }
+                    }
+                    if (!sawAnyData) {
+                        throw AiException("AI 连接中断：服务端没有返回任何内容（断流或网关异常），请重试")
+                    }
+                    // 兼容观测：部分中转不发 [DONE] 直接 EOF，合法但值得留证——进程内只记一次防刷屏
+                    if (!sawDone && !warnedNoDone) {
+                        warnedNoDone = true
+                        DiagLog.w(TAG_STREAM, "SSE 流未收到 [DONE] 就结束（中转兼容模式，按正常结束处理）")
                     }
                     val tail = think.finish()
                     if (tail.isNotEmpty()) {
