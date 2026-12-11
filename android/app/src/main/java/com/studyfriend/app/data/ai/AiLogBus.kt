@@ -44,6 +44,17 @@ data class AiLogSession(
     /** 第一段思考到达时刻；null=本次调用无思考（非推理模型） */
     val thinkFirstMs: Long? = null,
     val error: String? = null,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0,
+    val costCny: Double = 0.0,
+)
+
+data class TokenUsage(
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val totalTokens: Int = 0,
+    val costCny: Double = 0.0,
 )
 
 /**
@@ -63,6 +74,10 @@ object AiLogBus {
     private val lock = Any()
     private val sessions = ArrayList<AiLogSession>()
     private val _snapshots = MutableStateFlow<List<AiLogSession>>(emptyList())
+
+    /** 持久化钩子（StudyApp 注册写入 ai_usage_logs，纯单元测试未注册时静默跳过） */
+    @Volatile
+    var usagePersister: ((profileId: String, profileName: String, model: String, source: String, usage: TokenUsage, createdAt: Long) -> Unit)? = null
 
     /** 不可变快照：index 0 = 最新。日志页与设置页入口卡共用 */
     val snapshots: StateFlow<List<AiLogSession>> = _snapshots.asStateFlow()
@@ -106,6 +121,16 @@ object AiLogBus {
             state = AiLogState.STREAMING,
             thinking = tail(it.thinking + text),
             thinkFirstMs = it.thinkFirstMs ?: System.currentTimeMillis(),
+        )
+    }
+
+    /** 记录本轮调用的 Token 消耗与估算人民币成本 */
+    fun recordUsage(id: Long, usage: TokenUsage) = update(id) {
+        it.copy(
+            promptTokens = usage.promptTokens,
+            completionTokens = usage.completionTokens,
+            totalTokens = usage.totalTokens,
+            costCny = usage.costCny,
         )
     }
 
@@ -174,6 +199,9 @@ object AiLogBus {
                 else append(" ${s.chars}字")
             } else {
                 append(" 无输出")
+            }
+            if (s.totalTokens > 0) {
+                append(" · ${s.totalTokens}tok")
             }
         }
     }

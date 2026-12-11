@@ -130,6 +130,11 @@ internal fun ReNoteContent(
                         maxTokens = 4000,
                         source = "换个讲法",
                         reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
+                        profileId = llm.profileId,
+                        profileName = llm.profileName,
+                        rpmLimit = llm.rpmLimit,
+                        inputPricePerMillion = llm.inputPricePerMillion,
+                        outputPricePerMillion = llm.outputPricePerMillion,
                         messages = ReNote.messages(systemPrompt, paragraphText, note),
                     )
                 },

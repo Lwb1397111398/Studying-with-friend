@@ -13,7 +13,11 @@ import kotlinx.serialization.json.put
 object QuickQa {
 
     /** 一轮已完成的问答 */
-    data class Turn(val question: String, val answer: String)
+    data class Turn(
+        val question: String,
+        val answer: String,
+        val myGuess: String? = null,
+    )
 
     /**
      * 选中文字及其所在章/段上下文（截断在这里统一做，UI 层传原始文本）。
@@ -30,6 +34,10 @@ object QuickQa {
         val next: String?,
         val bookId: Long = -1L,
         val chapterId: Long = -1L,
+        val bookTitle: String = "",
+        val author: String = "",
+        val existingNote: String? = null,
+        val subject: String = com.studyfriend.app.data.db.DbValues.SUBJECT_LAW,
     )
 
     /** 浮条「问这是什么意思」的默认问题（词/句粒度共用，selection 字段即答案指向） */
@@ -43,22 +51,34 @@ object QuickQa {
 
     private val json = Json
 
-    /** user 消息 JSON：字段与 assets/prompts/quick_qa.txt 一一对应（myGuess 非空时带 my_guess 触发校对模式） */
+    /** user 消息 JSON：字段与 assets/prompts/quick_qa*.txt 一一对应；围绕选区居中裁长段并带书名/已有讲解 */
     fun userMessage(ctx: Ctx, question: String, myGuess: String? = null): String = buildJsonObject {
+        ctx.bookTitle.trim().takeIf { it.isNotEmpty() }?.let { put("book", it.take(80)) }
+        ctx.author.trim().takeIf { it.isNotEmpty() }?.let { put("author", it.take(40)) }
         put("chapter", ctx.chapterTitle)
         put("gist", ctx.gist.orEmpty().take(300))
+        ctx.existingNote?.trim()?.takeIf { it.isNotEmpty() }?.let { put("existing_note", it.take(400)) }
         put("selection", ctx.selection.take(500))
-        put("paragraph", ctx.paragraph.take(800))
+        put("paragraph", centerCrop(ctx.paragraph, ctx.selection, 800))
         put("prev", ctx.prev.orEmpty().take(400))
         put("next", ctx.next.orEmpty().take(400))
         put("question", question)
         myGuess?.trim()?.takeIf { it.isNotEmpty() }?.let { put("my_guess", it.take(500)) }
     }.toString()
 
+    /** 围绕选中文字居中截取长段，避免只截前 800 字时把段落后半段的选中句截掉 */
+    internal fun centerCrop(paragraph: String, selection: String, maxLen: Int = 800): String {
+        if (paragraph.length <= maxLen) return paragraph
+        val needle = selection.trim()
+        val hit = if (needle.isNotEmpty()) paragraph.indexOf(needle) else -1
+        if (hit < 0) return paragraph.take(maxLen)
+        val center = hit + needle.length / 2
+        val start = (center - maxLen / 2).coerceIn(0, paragraph.length - maxLen)
+        return paragraph.substring(start, start + maxLen)
+    }
+
     /**
-     * 完整消息列表：system + 首轮带全上下文 + 历史轮（只追加问答正文，上下文不重复发）
-     * + 本轮问题（追问只发问题本身）。历史取最近 10 轮，防长会话 token 膨胀。
-     * myGuess 仅首轮校对请求使用（非空时首轮 user 消息带 my_guess；追问轮不带，回到普通问答）。
+     * 完整消息列表：system + 首轮带全上下文 + 历史轮（保留 myGuess 防追问失忆）+ 本轮问题。
      */
     fun messages(
         systemPrompt: String,
@@ -75,14 +95,23 @@ object QuickQa {
         }
         recent.forEachIndexed { i, turn ->
             msgs += if (i == 0) {
-                // 首轮带全上下文，之后的轮次才能只发问题
-                AiMessage("user", userMessage(ctx, turn.question))
+                AiMessage("user", userMessage(ctx, turn.question, turn.myGuess))
             } else {
-                AiMessage("user", turn.question)
+                val follow = if (!turn.myGuess.isNullOrBlank()) {
+                    "【我的猜测】${turn.myGuess.take(500)}\n${turn.question}"
+                } else {
+                    turn.question
+                }
+                AiMessage("user", follow)
             }
             msgs += AiMessage("assistant", turn.answer)
         }
-        msgs += AiMessage("user", question)
+        val currentMsg = if (!myGuess.isNullOrBlank()) {
+            "【我的猜测】${myGuess.take(500)}\n$question"
+        } else {
+            question
+        }
+        msgs += AiMessage("user", currentMsg)
         return msgs
     }
 }

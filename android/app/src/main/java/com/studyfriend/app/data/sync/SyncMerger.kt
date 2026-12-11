@@ -173,8 +173,19 @@ object SyncMerger {
         for (m in local.memos + remote.memos) {
             val k = SyncBookKey.memoKey(m.chapterIdx, m.paraIdx, m.kind, m.createdAt, m.quote)
             val existing = memoMap[k]
-            if (existing == null || m.text.length > existing.text.length) {
+            if (existing == null) {
                 memoMap[k] = m
+            } else {
+                val chosenText = if (m.text.length > existing.text.length) m.text else existing.text
+                val resolved = existing.resolved || m.resolved
+                val resolvedAt = listOfNotNull(existing.resolvedAt, m.resolvedAt).maxOrNull()
+                val aiAnswer = listOfNotNull(existing.aiAnswer, m.aiAnswer).maxByOrNull { it.length }
+                memoMap[k] = existing.copy(
+                    text = chosenText,
+                    resolved = resolved,
+                    resolvedAt = resolvedAt,
+                    aiAnswer = aiAnswer,
+                )
             }
         }
         val mergedMemos = memoMap.entries
@@ -189,7 +200,15 @@ object SyncMerger {
         val qaMap = linkedMapOf<String, SyncQa>()
         for (q in local.qaHistory + remote.qaHistory) {
             val k = SyncBookKey.qaKey(q.chapterIdx, q.question, q.createdAt)
-            if (!qaMap.containsKey(k)) qaMap[k] = q
+            val existing = qaMap[k]
+            if (existing == null) {
+                qaMap[k] = q
+            } else {
+                qaMap[k] = existing.copy(
+                    quote = existing.quote.ifBlank { q.quote },
+                    myGuess = existing.myGuess.ifBlank { q.myGuess },
+                )
+            }
         }
         val mergedQa = qaMap.values
             .sortedWith(compareByDescending<SyncQa> { it.createdAt }.thenBy { it.chapterIdx })
@@ -235,6 +254,15 @@ object SyncMerger {
             mergedStats.getValue(day).toSortedMap()
         }
 
+        // 合书复述记录：并集去重
+        val recallMap = linkedMapOf<String, SyncRecallRecord>()
+        for (rec in local.recallRecords + remote.recallRecords) {
+            val k = SyncBookKey.recallKey(rec.chapterIdx, rec.createdAt, rec.recallText)
+            if (!recallMap.containsKey(k)) recallMap[k] = rec
+        }
+        val mergedRecalls = recallMap.values
+            .sortedWith(compareByDescending<SyncRecallRecord> { it.createdAt }.thenBy { it.chapterIdx })
+
         return RemoteBookState(
             syncKey = local.syncKey.ifBlank { remote.syncKey },
             bookTitle = winnerTitle,
@@ -249,6 +277,7 @@ object SyncMerger {
             qaHistory = mergedQa,
             quizAttempts = mergedAttempts,
             reviewItems = mergedReviews,
+            recallRecords = mergedRecalls,
             readingStats = sortedStats,
             deletedBookmarks = mergedBmDeleted,
             deletedMemos = mergedMemoDeleted,
@@ -258,7 +287,7 @@ object SyncMerger {
     private fun pickBetterReviewItem(a: SyncReviewItem, b: SyncReviewItem): SyncReviewItem {
         val ta = a.fsrsLastReviewAt
         val tb = b.fsrsLastReviewAt
-        return when {
+        val chosen = when {
             ta != null && tb != null -> when {
                 tb > ta -> b
                 ta > tb -> a
@@ -269,6 +298,8 @@ object SyncMerger {
             ta != null && tb == null -> a
             else -> if (min(a.dueAt, b.dueAt) == b.dueAt && b.dueAt < a.dueAt) b else a
         }
+        val mergedRef = chosen.refKey.ifBlank { if (chosen === a) b.refKey else a.refKey }
+        return if (mergedRef != chosen.refKey) chosen.copy(refKey = mergedRef) else chosen
     }
 
     /** 合并书籍内容与 AI 产物（章节 gist/terms、段落粗读标注、讲解卡、总结包、插图列表） */
@@ -366,6 +397,7 @@ object SyncMerger {
             paraNotes = mergedNotes,
             chapterAssets = mergedAssets,
             figures = mergedFigures,
+            subject = if (remoteNewer) remote.subject else local.subject,
         )
     }
 

@@ -151,6 +151,9 @@ class SettingsRepository(
             model = target.model.ifBlank { DEFAULT_MODEL },
             temperature = target.temperature.coerceIn(0.0, 1.0),
             reasoningEffort = target.reasoningEffort,
+            rpmLimit = target.rpmLimit.coerceAtLeast(0),
+            inputPricePerMillion = target.inputPricePerMillion.coerceAtLeast(0.0),
+            outputPricePerMillion = target.outputPricePerMillion.coerceAtLeast(0.0),
         )
     }
 

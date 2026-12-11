@@ -11,6 +11,7 @@ import com.studyfriend.app.data.ai.AiBudgets
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.PromptLoader
 import com.studyfriend.app.data.db.ChapterEntity
+import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.db.ParaMemoEntity
 import com.studyfriend.app.data.db.ParaNoteEntity
 import com.studyfriend.app.data.db.ParagraphEntity
@@ -75,12 +76,12 @@ class NotePlanner(
         val detail = settings.detailLevel()
         // 批D学情：该章读者批注进讲解输入（按单元成员段匹配）；有批注才升学情版本——
         // 无批注书版本号不变，已有讲解零重讲
+        val bookSubject = db.studyLoopDao().bookSubject(chapter.bookId) ?: DbValues.SUBJECT_LAW
         val memos = db.paraMemoDao().byChapterOnce(chapterId)
-        val noteVer = noteVersion(detail, memos.isNotEmpty())
-        // 档位与模型都参与缓存判定：切档/换讲解档案后旧卡失效重生成，设置才真正生效
+        // 档位、模型、学科与单单元批注各自参与缓存判定，避免单条批注雪崩整章缓存
         val noteModelActual = llm.model
         val systemPrompt = buildString {
-            append(PromptLoader.load(context, PROMPT_NOTE))
+            append(PromptLoader.load(context, PROMPT_NOTE, bookSubject))
             when (detail) {
                 "简略" -> append(
                     "\n\n本次讲解详略：简略。friendly 只写 150~280 字，围绕最核心的一个点讲透，类比从简；check_questions 最多 1 条。",
@@ -119,8 +120,10 @@ class NotePlanner(
                         val unit = units[i]
                         val paraIds = ParaIdsCodec.encode(unit.members.map { it.id })
                         val existing = notesByParaIds[paraIds]
+                        val unitMemos = memos.filter { m -> unit.members.any { it.id == m.paraId } }
+                        val unitNoteVer = unitMemoVersion(detail, bookSubject, unitMemos)
                         if (!force && existing != null &&
-                            existing.promptVersion == noteVer &&
+                            existing.promptVersion == unitNoteVer &&
                             existing.model == noteModelActual &&
                             existing.friendly.isNotBlank()
                         ) {
@@ -130,7 +133,7 @@ class NotePlanner(
                         try {
                             // 生成成功后才删旧插新：失败/中断时旧卡保留不丢（最终 QA P2-2）；
                             // 删+插包事务，多 lane 并发写库时防"删了旧的新没插进"
-                            val note = runUnitWithRetry(unit, chapter, paragraphs, systemPrompt, llm, noteVer, memos, aiGate)
+                            val note = runUnitWithRetry(unit, chapter, paragraphs, systemPrompt, llm, unitNoteVer, unitMemos, aiGate)
                             db.withTransaction {
                                 db.paraNoteDao().deleteByParaIds(paraIds)
                                 db.paraNoteDao().insert(note)
@@ -249,6 +252,11 @@ class NotePlanner(
                     maxTokens = AiBudgets.OUTPUT_TOKENS_PLANNER,
                     source = "段落讲解",
                     reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
+                    profileId = llm.profileId,
+                    profileName = llm.profileName,
+                    rpmLimit = llm.rpmLimit,
+                    inputPricePerMillion = llm.inputPricePerMillion,
+                    outputPricePerMillion = llm.outputPricePerMillion,
                     messages = listOf(
                         AiMessage("system", systemPrompt),
                         AiMessage("user", userJson),
@@ -283,11 +291,34 @@ class NotePlanner(
         /** 批D：单个讲解单元最多带的读者批注条数（学情进输入） */
         const val MEMO_INPUT_MAX = 10
 
-        /** 档位拼进版本号：标准 = 原版（老卡不失效），简略/深入 = 带后缀版本，切档后旧卡自然重生成。
-         *  批D学情：该章有读者批注时再追加 "-s1" 后缀（学情进输入），无批注书版本不变零重讲 */
-        fun noteVersion(detailLevel: String, hasLearnerContext: Boolean = false): String {
-            val base = if (detailLevel == "标准") NOTE_VERSION else "$NOTE_VERSION-$detailLevel"
-            return if (hasLearnerContext) "$base-s1" else base
+        /** 档位与学科拼进版本号：法学默认保持 NOTE_VERSION，其他学科与单元级批注哈希局部隔离，不雪崩整章缓存 */
+        fun noteVersion(
+            detailLevel: String,
+            hasLearnerContext: Boolean = false,
+            subject: String = DbValues.SUBJECT_LAW,
+            memoHash: String = "",
+        ): String {
+            val subSuffix = if (subject == DbValues.SUBJECT_LAW) "" else "-${subject.lowercase()}"
+            val base = (if (detailLevel == "标准") NOTE_VERSION else "$NOTE_VERSION-$detailLevel") + subSuffix
+            return when {
+                memoHash.isNotBlank() -> "$base-s1-$memoHash"
+                hasLearnerContext -> "$base-s1"
+                else -> base
+            }
+        }
+
+        internal fun unitMemoVersion(
+            detailLevel: String,
+            subject: String,
+            unitMemos: List<ParaMemoEntity>,
+        ): String {
+            if (unitMemos.isEmpty()) return noteVersion(detailLevel, hasLearnerContext = false, subject = subject)
+            val digest = unitMemos.sortedBy { it.id }
+                .joinToString("|") { "${it.id}:${it.kind}:${it.text}" }
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(digest.toByteArray(Charsets.UTF_8))
+            val tag = md.take(4).joinToString("") { "%02x".format(it) }
+            return noteVersion(detailLevel, hasLearnerContext = true, subject = subject, memoHash = tag)
         }
 
         /** 是否当前版本的讲解卡（含档位后缀变体）——渲染/统计/总结输入侧过滤统一走这里 */

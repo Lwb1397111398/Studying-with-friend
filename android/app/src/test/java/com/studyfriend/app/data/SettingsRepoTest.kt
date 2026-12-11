@@ -355,6 +355,36 @@ class SettingsRepoTest {
         }
     }
 
+    @Test
+    fun rpmAndTokenPricing_roundTrip_andNoneEffort() = runBlocking {
+        val database = db()
+        val repo = SettingsRepository(database, FakeSecretStore())
+        try {
+            repo.saveProfile(
+                LlmProfile(
+                    id = "custom1",
+                    name = "限流计费档",
+                    baseUrl = "https://api.example.com/v1",
+                    model = "qwen-max",
+                    temperature = 0.2,
+                    reasoningEffort = "none",
+                    rpmLimit = 18,
+                    inputPricePerMillion = 2.4,
+                    outputPricePerMillion = 9.6,
+                ),
+                "sk-rate",
+            )
+            repo.saveAssign(LlmAssign(main = "custom1"))
+            val resolved = repo.resolveLlm(LlmRole.MAIN)!!
+            assertEquals("none", resolved.reasoningEffort)
+            assertEquals(18, resolved.rpmLimit)
+            assertEquals(2.4, resolved.inputPricePerMillion, 1e-9)
+            assertEquals(9.6, resolved.outputPricePerMillion, 1e-9)
+        } finally {
+            database.close()
+        }
+    }
+
     private companion object {
         const val DEFAULT_VISION_NAME = "LongCat-2.5-Preview"
     }

@@ -28,11 +28,13 @@ import com.studyfriend.app.data.importer.BookParser
 import com.studyfriend.app.data.importer.CancelledImportException
 import com.studyfriend.app.data.importer.CustomRegexNoMatchException
 import com.studyfriend.app.data.importer.DecodeException
+import com.studyfriend.app.data.importer.DocxParser
 import com.studyfriend.app.data.importer.KitBookParser
 import com.studyfriend.app.data.importer.KitFigureMatcher
 import com.studyfriend.app.data.importer.KitFigureMeta
 import com.studyfriend.app.data.importer.KitMeta
 import com.studyfriend.app.data.importer.KitZipReader
+import com.studyfriend.app.data.importer.MarkdownParser
 import com.studyfriend.app.data.importer.ParsedChapter
 import com.studyfriend.app.data.importer.PhantomTocFilter
 import com.studyfriend.app.data.importer.PdfExtractResult
@@ -91,6 +93,7 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
 
     var bookTitle by mutableStateOf("")
     var author by mutableStateOf("")
+    var bookSubject by mutableStateOf(DbValues.SUBJECT_LAW)
 
     var encoding by mutableStateOf(TextLoader.AUTO)
         private set
@@ -172,6 +175,8 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
     private var kitZipFigures: List<KitFigureMeta> = emptyList()
     private var sourceType = DbValues.SRC_PASTE
     private var sourceUri = ""
+    private var docFormat: String = "TEXT"
+    private var parsedDocxChapters: List<ParsedChapter>? = null
     /** 最近一次尝试读取的文件，手动改编码后据此重读 */
     private var lastUri: Uri? = null
     /** 视觉转写统计备注（OPT-E）；解析兜底提示不存在时在 parseNote 里展示 */
@@ -284,6 +289,8 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 sourceText = text
                 sourceType = DbValues.SRC_PASTE
+                docFormat = "TEXT"
+                parsedDocxChapters = null
                 lastUri = null
                 isPdf = false
                 kitMeta = null // 粘贴不走 KIT 直入（几 MB 成品 txt 贴不进输入框，文件导入才是主链路）
@@ -336,13 +343,25 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                 tocState = TocProbeState.Idle
                 probeSegments = null
                 clearFrontProbeState()
-                // IO：文件名/mime 查询 + 解码/PDF 提取都在 IO 线程，结果回主线程赋值
+                // IO：文件名/mime 查询 + 解码/PDF/DOCX/MD 提取都在 IO 线程，结果回主线程赋值
+                var nextFormat = "TEXT"
+                var docxTitle: String? = null
+                var docxAuthor: String? = null
+                var mdTitle: String? = null
+                var mdAuthor: String? = null
+                var nextDocxChapters: List<ParsedChapter>? = null
                 val (name, pdf, text) = withContext(Dispatchers.IO) {
                     val displayName = queryDisplayName(uri) ?: uri.lastPathSegment.orEmpty()
+                    val mime = app.contentResolver.getType(uri).orEmpty()
                     val isPdfFile = displayName.endsWith(".pdf", ignoreCase = true) ||
-                        app.contentResolver.getType(uri) == "application/pdf"
+                        mime == "application/pdf"
                     val isZipFile = displayName.endsWith(".zip", ignoreCase = true) ||
-                        app.contentResolver.getType(uri)?.contains("zip") == true
+                        mime.contains("zip", ignoreCase = true)
+                    val isDocxFile = displayName.endsWith(".docx", ignoreCase = true) ||
+                        mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    val isMdFile = displayName.endsWith(".md", ignoreCase = true) ||
+                        displayName.endsWith(".markdown", ignoreCase = true) ||
+                        mime.contains("markdown", ignoreCase = true)
                     val content: String
                     if (isPdfFile) {
                         phase = "提取 PDF 文字"
@@ -403,8 +422,20 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                         kitMeta = zipData.meta
                         kitZipFigures = zipData.figures
                         content = KitBookParser.stripMeta(zipData.text)
+                    } else if (isDocxFile) {
+                        phase = "解析 Word 文档"
+                        val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: ByteArray(0)
+                        val parsedDocx = DocxParser.parse(bytes, KitBookParser.preferredTitle(null, displayName))
+                        nextFormat = "DOCX"
+                        docxTitle = parsedDocx.title
+                        docxAuthor = parsedDocx.author
+                        nextDocxChapters = parsedDocx.chapters
+                        content = parsedDocx.chapters.joinToString("\n\n") { ch ->
+                            ch.title + "\n" + ch.paras.joinToString("\n\n") { it.text }
+                        }
                     } else {
-                        phase = "读取文件"
+                        phase = if (isMdFile) "读取 Markdown" else "读取文件"
                         val decoded = TextLoader.decode(
                             app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                                 ?: ByteArray(0),
@@ -412,13 +443,30 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                         ).text
                         // KIT 成品书检测：头部协议块命中 → 剥块、记元数据，parse 走电脑侧章界
                         kitMeta = KitBookParser.extract(decoded)
-                        content = if (kitMeta != null) KitBookParser.stripMeta(decoded) else decoded
+                        if (kitMeta != null) {
+                            content = KitBookParser.stripMeta(decoded)
+                        } else if (isMdFile) {
+                            nextFormat = "MD"
+                            val previewMd = MarkdownParser.parse(decoded, KitBookParser.preferredTitle(null, displayName))
+                            mdTitle = previewMd.title
+                            mdAuthor = previewMd.author
+                            content = decoded
+                        } else {
+                            content = decoded
+                        }
                     }
                     Triple(displayName, isPdfFile, content)
                 }
                 progress = null // 提取结束，进度条让位给解析阶段文案
                 sourceText = text
-                sourceType = if (pdf) DbValues.SRC_PDF else DbValues.SRC_TXT
+                docFormat = nextFormat
+                parsedDocxChapters = nextDocxChapters
+                sourceType = when {
+                    pdf -> DbValues.SRC_PDF
+                    nextFormat == "DOCX" -> DbValues.SRC_DOCX
+                    nextFormat == "MD" -> DbValues.SRC_MD
+                    else -> DbValues.SRC_TXT
+                }
                 sourceUri = uri.toString()
                 sourceName = name
                 isPdf = pdf
@@ -426,25 +474,23 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                 editedTitles.clear()
                 deleted = emptySet()
                 drainImportDone()
-                // KIT 书用电脑侧元数据书名直接覆盖（实景轮 2026-11-21：kit.json title 是
-                // 电脑侧权威书名，用户在导入页随手填的占位名应被替换，不满意可在书架重命名）；
-                // 无元数据时保持原状——只在书名空白时用文件名兜底（zip 图包文件名固定带
-                // 「_Kit图包」尾巴，直接取文件名会把尾巴带进书名）
+                // KIT / DOCX / Markdown 若带标题元信息且当前书名为空则优先选用
                 val kitTitle = kitMeta?.title?.takeIf { it.isNotBlank() }
                 bookTitle = when {
-                    // 站源尾巴清洗（实景体验轮 2026-11-21）：kit title 从书源文件名继承时
-                    // 会带「_（z-library.sk,…）」，与 preferredTitle 文件名兜底同口径剥掉
                     kitTitle != null ->
                         KitBookParser.cleanSiteTail(kitTitle).ifBlank { KitBookParser.preferredTitle(null, name) }
+                    bookTitle.isBlank() && !docxTitle.isNullOrBlank() -> docxTitle!!
+                    bookTitle.isBlank() && !mdTitle.isNullOrBlank() -> mdTitle!!
                     bookTitle.isBlank() -> KitBookParser.preferredTitle(null, name)
                     else -> bookTitle
                 }
-                // 作者尾巴拆分（第六波）：《条文选注第3册》实录书名剥站源后仍带「_(朱庆育)」——
-                // 尾部作者组拆到作者栏（作者框为空时才填，用户手填优先）；书名部件括号不误伤
+                // 作者尾巴拆分 + DOCX/Markdown frontmatter 作者填充
                 run {
                     val (t, a) = KitBookParser.splitAuthorTail(bookTitle)
                     if (t.isNotBlank()) bookTitle = t
                     if (a != null && author.isBlank()) author = a
+                    if (author.isBlank() && !docxAuthor.isNullOrBlank()) author = docxAuthor!!
+                    if (author.isBlank() && !mdAuthor.isNullOrBlank()) author = mdAuthor!!
                 }
                 parse()
                 // 批B：大书 OCR/提取期间用户可离开导入页（识别在 viewModelScope 后台继续）；
@@ -483,6 +529,8 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
         error = message
         sourceText = null
         kitMeta = null
+        docFormat = "TEXT"
+        parsedDocxChapters = null
         parseNote = null
         figureNoteDetail = null
         clearFigures()
@@ -801,10 +849,10 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
         return t
     }
 
-    /** 编码下拉选择；TXT 文件读取过即用新编码重读（手动兜底链路） */
+    /** 编码下拉选择；TXT/MD 文件读取过即用新编码重读（手动兜底链路） */
     fun onEncodingChanged(choice: String) {
         encoding = choice
-        if (!isPdf) lastUri?.let { loadFile(it) }
+        if (!isPdf && docFormat != "DOCX") lastUri?.let { loadFile(it) }
     }
 
     /** 换识别规则重切（§2.3）；null 恢复内置正则族。失败时保留当前解析结果。
@@ -856,6 +904,7 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                     overviewJson = null,
                     createdAt = now,
                     updatedAt = now,
+                    subject = bookSubject,
                 )
                 // P3b-2 目录驱动校准：探针 Done 时先校准（CPU 密集放 Default），成功用校准
                 // 产物落库（含节行/重排段落），失败走现状零回归；改名查 editedTitles 须先经
@@ -948,11 +997,14 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
         sourceText = null
         sourceName = ""
         kitMeta = null
+        docFormat = "TEXT"
+        parsedDocxChapters = null
         sourceType = DbValues.SRC_PASTE
         sourceUri = ""
         lastUri = null
         bookTitle = ""
         author = ""
+        bookSubject = DbValues.SUBJECT_LAW
         encoding = TextLoader.AUTO
         busy = false
         error = null
@@ -1041,6 +1093,10 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                     // KIT 成品书：章界权威在电脑侧章表（bookocr-kit chapters 对账产物），
                     // 正则切章/目录探针/前置分块/盲切全跳过，reparse 的 regex 同样不参与
                     KitBookParser.parse(text, kit) to 0
+                } else if (docFormat == "DOCX" && currentRegex == null && parsedDocxChapters != null) {
+                    parsedDocxChapters!! to 0
+                } else if (docFormat == "MD" && currentRegex == null) {
+                    MarkdownParser.parse(text, KitBookParser.preferredTitle(null, sourceName)).chapters to 0
                 } else {
                     // styleAware 与 assembleText 打标同源（isPdf）：PDF=true 认〔标题〕前缀并
                     // 启用字号门槛，TXT=false 完全保持 P2 行为

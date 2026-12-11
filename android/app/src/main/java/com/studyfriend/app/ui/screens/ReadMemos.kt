@@ -53,15 +53,16 @@ internal fun MemoDraftDialog(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!doubt) {
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        placeholder = { Text("写下你的想法…") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = if (doubt) { { Text("具体疑问（可选）") } } else null,
+                    placeholder = {
+                        Text(if (doubt) "写下哪里没看懂，稍后集中问 AI…" else "写下你的想法…")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 3,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -120,7 +121,23 @@ internal fun ParaMemosDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Text(m.text, style = MaterialTheme.typography.bodyMedium)
+                        val bodyText = when {
+                            m.kind == ParaMemoEntity.KIND_DOUBT && m.text.isNotBlank() ->
+                                (if (m.resolved) "[存疑·已弄懂] " else "[存疑] ") + m.text
+                            m.kind == ParaMemoEntity.KIND_DOUBT ->
+                                if (m.resolved) "[存疑·已弄懂]" else "[存疑·待解答]"
+                            else -> m.text
+                        }
+                        if (bodyText.isNotBlank()) {
+                            Text(bodyText, style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (!m.aiAnswer.isNullOrBlank()) {
+                            Text(
+                                "AI 解答：${m.aiAnswer}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,

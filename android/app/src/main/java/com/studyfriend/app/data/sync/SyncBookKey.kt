@@ -75,4 +75,7 @@ object SyncBookKey {
 
     fun qaKey(chapterIdx: Int, question: String, createdAt: Long): String =
         "$chapterIdx|${sha256Hex(question).take(10)}|$createdAt"
+
+    fun recallKey(chapterIdx: Int, createdAt: Long, recallText: String): String =
+        "$chapterIdx|$createdAt|${sha256Hex(recallText).take(10)}"
 }

@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -58,10 +59,15 @@ data class ChatRequest(
     /** 思考过程回调（2026-11-28 老板诉求「思考亮出来、思考完折叠」）：推理模型 &lt;think&gt; 段
      *  增量，仅盯屏弹层显示用；null=照旧静默滤除。不进返回值/落库/AI 运行日志（日志保持正文口径） */
     val onThink: ((String) -> Unit)? = null,
-    /** 思考强度（2026-11-28）：null/空白 = 不传（服务商默认）；low/medium/high 请求体带
-     *  reasoning_effort（OpenAI 兼容口径，中转站透传最广）。不支持的端点一般忽略未知参数；
-     *  报错时把档案的思考强度调回「默认」即可。 */
+    /** 思考强度（2026-11-28；第 3 期新增 "none" 关闭）：null/空白 = 不传（服务商默认）；none/low/medium/high 请求体带
+     *  reasoning_effort（OpenAI 兼容口径，中转站透传最广）。若端点 400 拒收则自动剥离重发。 */
     val reasoningEffort: String? = null,
+    val includeUsage: Boolean = true,
+    val profileId: String = "",
+    val profileName: String = "",
+    val rpmLimit: Int = 0,
+    val inputPricePerMillion: Double = 0.0,
+    val outputPricePerMillion: Double = 0.0,
 )
 
 /**
@@ -74,6 +80,9 @@ object AiClient {
     private val json = Json { ignoreUnknownKeys = true }
 
     private const val TAG_STREAM = "AiStream"
+
+    /** 按档案 ID 独立限流的滑动窗口 RPM 控制器（单测可替换） */
+    internal var rateLimiter = ProfileRateLimiter()
 
     /** 进程内只警告一次「流没收到 [DONE]」：多数中转都不发，逐次记录会把诊断日志刷成噪音 */
     @Volatile
@@ -173,129 +182,171 @@ object AiClient {
         raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it in 0.0..1.0 } ?: fallback
 
     suspend fun chat(req: ChatRequest, onDelta: (String) -> Unit = {}): String {
-        // AI 运行日志（2026-11-28）：begin 即开始记，streaming 紧跟其后（限流已移除，无排队段）
         val logId = AiLogBus.begin(req.source, req.model)
-        AiLogBus.streaming(logId)
-        return withContext(Dispatchers.IO) {
-            val url = normalizeChatUrl(req.baseUrl).toHttpUrlOrNull()
-            if (url == null) {
-                // 非法地址（旧版 MalformedURLException 路径）：用户存了坏配置时的专属文案
-                AiLogBus.finish(logId, error = "API 地址格式不正确，请检查设置")
-                throw AiException("API 地址格式不正确，请检查设置")
+        val url = normalizeChatUrl(req.baseUrl).toHttpUrlOrNull()
+        if (url == null) {
+            AiLogBus.finish(logId, error = "API 地址格式不正确，请检查设置")
+            throw AiException("API 地址格式不正确，请检查设置")
+        }
+        try {
+            if (req.rpmLimit > 0) {
+                val limiterKey = req.profileId.ifBlank { "${req.baseUrl}|${req.model}" }
+                rateLimiter.acquire(limiterKey, req.rpmLimit)
             }
-            val job = coroutineContext[Job]
-            // 阻塞中的 SSE 读要靠 call.cancel() 打断（okhttp cancel 线程安全、立即生效，
-            // 会中断阻塞 read 让它抛 IOException）。挂一个哨兵子协程：取消传播到它时
-            // finally 里 cancel。
-            // （invokeOnCompletion 默认 onCancelling=false 等完全结束才触发，为时已晚；
-            //   onCancelling=true 版本是 internal API，故用哨兵这一公开惯用法）
-            val call = http.newBuilder()
-                .readTimeout(req.readTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .build()
-                .newCall(
-                    Request.Builder().url(url)
-                        .header("Authorization", "Bearer ${req.apiKey}")
-                        .header("Accept", "text/event-stream")
-                        .post(bodyOf(req).toRequestBody("application/json".toMediaType()))
-                        .build(),
-                )
-            val watcher = launch {
-                try {
-                    awaitCancellation()
-                } finally {
-                    call.cancel()
-                }
-            }
-            try {
-                call.execute().use { r ->
-                    // 取消可能发生在连接/发请求阶段：响应头一到就检查，别等读超时
-                    coroutineContext.ensureActive()
-                    if (r.code !in 200..299) {
-                        val msg = friendlyHttp(r.code, errorHead(r))
-                        AiLogBus.finish(logId, error = msg)
-                        throw AiException(msg, httpCode = r.code)
-                    }
-
-                    // think 标签抑制（实景体验轮 2026-11-21）：推理模型（MiniMax-M2.5 实录）把
-                    // 思考过程内联在正文增量里，这里收口后所有消费者拿到的都是干净正文。
-                    // 思考双路：AiLogBus.think 进运行日志（老板诉求「日志里也想看思考」，
-                    // 所有调用都记）+ req.onThink 另路回调（随手问/换个讲法盯屏显示用）
-                    val think = ThinkSuppressor { t ->
-                        AiLogBus.think(logId, t)
-                        req.onThink?.invoke(t)
-                    }
-                    val full = StringBuilder()
-                    // 断流检测（2026-12-11 老板问「多并发时没回/断流会不会自动断开」）：
-                    // SSE 读到 EOF 有两种含义——正常结束（发了 [DONE]）或连接被中途掐断。
-                    // 一个 data 行都没收到 = 服务端 200 后立刻断（网关抖动/中间设备掐连接），
-                    // 旧实现会当成功返回空串，上层只能靠「解析失败」间接兜；现在直接抛可重试
-                    // 异常，中断原因进 AI 运行日志与结果行。
-                    var sawAnyData = false
-                    var sawDone = false
-                    r.body?.charStream()?.buffered()?.useLines { lines ->
-                        for (line in lines) {
-                            coroutineContext.ensureActive()
-                            if (!line.startsWith("data:")) continue
-                            sawAnyData = true
-                            val data = line.removePrefix("data:").trim()
-                            if (data == "[DONE]") {
-                                sawDone = true
-                                break
-                            }
-                            val delta = extractDelta(data)
-                            if (delta.isNotEmpty()) {
-                                val visible = think.feed(delta)
-                                if (visible.isNotEmpty()) {
-                                    full.append(visible)
-                                    onDelta(visible)
-                                    AiLogBus.delta(logId, visible)
-                                }
-                            }
+            AiLogBus.streaming(logId)
+            return withContext(Dispatchers.IO) {
+                val job = coroutineContext[Job]
+                var curReq = req
+                var strippedReasoning = false
+                var strippedStreamOpts = false
+                var resultText = ""
+                var doneLoop = false
+                while (!doneLoop) {
+                    val call = http.newBuilder()
+                        .readTimeout(curReq.readTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                        .build()
+                        .newCall(
+                            Request.Builder().url(url)
+                                .header("Authorization", "Bearer ${curReq.apiKey}")
+                                .header("Accept", "text/event-stream")
+                                .post(bodyOf(curReq).toRequestBody("application/json".toMediaType()))
+                                .build(),
+                        )
+                    val watcher = launch {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            call.cancel()
                         }
                     }
-                    if (!sawAnyData) {
-                        throw AiException("AI 连接中断：服务端没有返回任何内容（断流或网关异常），请重试")
+                    try {
+                        call.execute().use { r ->
+                            coroutineContext.ensureActive()
+                            if (r.code == 400) {
+                                val bodyStr = errorHead(r)
+                                val lower = bodyStr.lowercase()
+                                val rejectedJsonMode = curReq.jsonMode &&
+                                    (lower.contains("response_format") || lower.contains("json_object") || lower.contains("json_schema"))
+                                if (!rejectedJsonMode) {
+                                    val downgrade = choose400Downgrade(curReq, lower, strippedReasoning, strippedStreamOpts)
+                                    if (downgrade != null) {
+                                        strippedReasoning = downgrade.strippedReasoning
+                                        strippedStreamOpts = downgrade.strippedStreamOpts
+                                        curReq = downgrade.nextReq
+                                        DiagLog.w(
+                                            TAG_STREAM,
+                                            "HTTP 400 自动剥离参数重发：effort=${curReq.reasoningEffort}, usage=${curReq.includeUsage}",
+                                        )
+                                        return@use
+                                    }
+                                }
+                                throw AiException(friendlyHttp(r.code, bodyStr), httpCode = 400)
+                            }
+                            if (r.code !in 200..299) {
+                                throw AiException(friendlyHttp(r.code, errorHead(r)), httpCode = r.code)
+                            }
+
+                            val think = ThinkSuppressor { t ->
+                                AiLogBus.think(logId, t)
+                                curReq.onThink?.invoke(t)
+                            }
+                            val full = StringBuilder()
+                            var sawAnyData = false
+                            var sawDone = false
+                            var lastUsage: SseUsage? = null
+                            r.body?.charStream()?.buffered()?.useLines { lines ->
+                                for (line in lines) {
+                                    coroutineContext.ensureActive()
+                                    if (!line.startsWith("data:")) continue
+                                    sawAnyData = true
+                                    val data = line.removePrefix("data:").trim()
+                                    if (data == "[DONE]") {
+                                        sawDone = true
+                                        break
+                                    }
+                                    val chunk = extractSseChunk(data)
+                                    if (chunk.reasoning.isNotEmpty()) {
+                                        AiLogBus.think(logId, chunk.reasoning)
+                                        curReq.onThink?.invoke(chunk.reasoning)
+                                    }
+                                    if (chunk.content.isNotEmpty()) {
+                                        val visible = think.feed(chunk.content)
+                                        if (visible.isNotEmpty()) {
+                                            full.append(visible)
+                                            onDelta(visible)
+                                            AiLogBus.delta(logId, visible)
+                                        }
+                                    }
+                                    if (chunk.usage != null) {
+                                        lastUsage = chunk.usage
+                                    }
+                                }
+                            }
+                            if (!sawAnyData) {
+                                throw AiException("AI 连接中断：服务端没有返回任何内容（断流或网关异常），请重试")
+                            }
+                            if (!sawDone && !warnedNoDone) {
+                                warnedNoDone = true
+                                DiagLog.w(TAG_STREAM, "SSE 流未收到 [DONE] 就结束（中转兼容模式，按正常结束处理）")
+                            }
+                            val tail = think.finish()
+                            if (tail.isNotEmpty()) {
+                                full.append(tail)
+                                onDelta(tail)
+                                AiLogBus.delta(logId, tail)
+                            }
+                            lastUsage?.let { u ->
+                                val cost =
+                                    (u.promptTokens * curReq.inputPricePerMillion +
+                                        u.completionTokens * curReq.outputPricePerMillion) / 1_000_000.0
+                                val recorded = TokenUsage(
+                                    promptTokens = u.promptTokens,
+                                    completionTokens = u.completionTokens,
+                                    totalTokens = u.totalTokens,
+                                    costCny = cost,
+                                )
+                                AiLogBus.recordUsage(logId, recorded)
+                                AiLogBus.usagePersister?.invoke(
+                                    curReq.profileId,
+                                    curReq.profileName.ifBlank { curReq.model },
+                                    curReq.model,
+                                    curReq.source.ifBlank { curReq.model },
+                                    recorded,
+                                    System.currentTimeMillis(),
+                                )
+                            }
+                            resultText = full.toString()
+                            doneLoop = true
+                        }
+                    } finally {
+                        watcher.cancel()
                     }
-                    // 兼容观测：部分中转不发 [DONE] 直接 EOF，合法但值得留证——进程内只记一次防刷屏
-                    if (!sawDone && !warnedNoDone) {
-                        warnedNoDone = true
-                        DiagLog.w(TAG_STREAM, "SSE 流未收到 [DONE] 就结束（中转兼容模式，按正常结束处理）")
-                    }
-                    val tail = think.finish()
-                    if (tail.isNotEmpty()) {
-                        full.append(tail)
-                        onDelta(tail)
-                        AiLogBus.delta(logId, tail)
-                    }
-                    AiLogBus.finish(logId)
-                    full.toString()
                 }
-            } catch (e: CancellationException) {
-                AiLogBus.cancel(logId)
-                throw e
-            } catch (e: AiException) {
-                AiLogBus.finish(logId, error = e.message)
-                throw e
-            } catch (e: IOException) {
-                // call.cancel() 触发的"取消型" IOException 还原为取消，不冒充网络错误
-                if (job?.isCancelled == true) {
-                    AiLogBus.cancel(logId)
-                    throw CancellationException("cancelled")
-                }
-                val msg = friendlyIo(e)
-                AiLogBus.finish(logId, error = msg)
-                throw AiException(msg)
-            } catch (e: Exception) {
-                if (job?.isCancelled == true) {
-                    AiLogBus.cancel(logId)
-                    throw CancellationException("cancelled")
-                }
-                val msg = "请求失败：${e.message ?: "未知错误"}"
-                AiLogBus.finish(logId, error = msg)
-                throw AiException(msg)
-            } finally {
-                watcher.cancel()
+                AiLogBus.finish(logId)
+                resultText
             }
+        } catch (e: CancellationException) {
+            AiLogBus.cancel(logId)
+            throw e
+        } catch (e: AiException) {
+            AiLogBus.finish(logId, error = e.message)
+            throw e
+        } catch (e: IOException) {
+            if (coroutineContext[Job]?.isCancelled == true) {
+                AiLogBus.cancel(logId)
+                throw CancellationException("cancelled")
+            }
+            val msg = friendlyIo(e)
+            AiLogBus.finish(logId, error = msg)
+            throw AiException(msg)
+        } catch (e: Exception) {
+            if (coroutineContext[Job]?.isCancelled == true) {
+                AiLogBus.cancel(logId)
+                throw CancellationException("cancelled")
+            }
+            val msg = "请求失败：${e.message ?: "未知错误"}"
+            AiLogBus.finish(logId, error = msg)
+            throw AiException(msg)
         }
     }
 
@@ -351,13 +402,19 @@ object AiClient {
         seed: String?,
         corrective: String?,
     ): T {
+        val hasSeed = !seed.isNullOrBlank()
+        val seedUserPrompt = when {
+            corrective != null -> "上一轮输出的问题：$corrective。请修正后重新输出完整 JSON。"
+            hasSeed -> RETRY_HINT
+            else -> null
+        }
         val plainReq = req.copy(
             jsonMode = false,
             messages = req.messages +
-                // 降档种子：JSON mode 档已产出内容时作为 assistant 上下文带入（帮模型对齐格式）；
-                // 空正文不追加空 content 的 assistant 消息（部分网关校验拒绝空 content）
-                (if (!seed.isNullOrBlank()) listOf(AiMessage("assistant", seed.take(2000))) else emptyList()) +
-                (if (corrective != null) listOf(AiMessage("user", "上一轮输出的问题：$corrective。请修正后重新输出完整 JSON。")) else emptyList()),
+                // 降档种子：JSON mode 档已产出内容时作为 assistant 上下文带入，
+                // 并务必成对追加 user 纠正提示，确保消息列表末尾永远是 role="user"
+                (if (hasSeed) listOf(AiMessage("assistant", seed!!.take(2000))) else emptyList()) +
+                (if (seedUserPrompt != null) listOf(AiMessage("user", seedUserPrompt)) else emptyList()),
         )
         val first = chat(plainReq, onDelta)
         val parsed = parseJson(first, deserializer)
@@ -405,6 +462,12 @@ object AiClient {
             // 思考强度（OpenAI 兼容口径）：空白值不发，保持与服务商默认完全一致的旧行为
             put("reasoning_effort", it)
         }
+        if (req.includeUsage) {
+            put("stream_options", buildJsonObject { put("include_usage", true) })
+        }
+        if (req.includeUsage) {
+            put("stream_options", buildJsonObject { put("include_usage", true) })
+        }
         if (req.jsonMode) {
             // P0-② 降档梯子第 1 档：JSON mode（OpenAI 兼容 response_format）
             put("response_format", buildJsonObject { put("type", "json_object") })
@@ -435,18 +498,86 @@ object AiClient {
         }
     }.toString()
 
-    /** 宽松取 choices[0].delta.content：任何缺字段/形状不符都给空串，不让单行坏数据毁掉整次流 */
-    private fun extractDelta(data: String): String = try {
+    private data class SseUsage(
+        val promptTokens: Int,
+        val completionTokens: Int,
+        val totalTokens: Int,
+    )
+
+    private data class SseChunk(
+        val content: String = "",
+        val reasoning: String = "",
+        val usage: SseUsage? = null,
+    )
+
+    private data class DowngradeStep(
+        val nextReq: ChatRequest,
+        val strippedReasoning: Boolean,
+        val strippedStreamOpts: Boolean,
+    )
+
+    private fun choose400Downgrade(
+        req: ChatRequest,
+        lowerError: String,
+        strippedReasoning: Boolean,
+        strippedStreamOpts: Boolean,
+    ): DowngradeStep? {
+        val canStripReasoning = !strippedReasoning && !req.reasoningEffort.isNullOrBlank()
+        val canStripStreamOpts = !strippedStreamOpts && req.includeUsage
+        val mentionsReasoning = lowerError.contains("reasoning") || lowerError.contains("effort")
+        val mentionsStreamOpts = lowerError.contains("stream_options") || lowerError.contains("include_usage")
+        return when {
+            canStripReasoning && mentionsReasoning -> DowngradeStep(
+                nextReq = req.copy(reasoningEffort = null),
+                strippedReasoning = true,
+                strippedStreamOpts = strippedStreamOpts,
+            )
+            canStripStreamOpts && mentionsStreamOpts -> DowngradeStep(
+                nextReq = req.copy(includeUsage = false),
+                strippedReasoning = strippedReasoning,
+                strippedStreamOpts = true,
+            )
+            canStripReasoning -> DowngradeStep(
+                nextReq = req.copy(reasoningEffort = null),
+                strippedReasoning = true,
+                strippedStreamOpts = strippedStreamOpts,
+            )
+            canStripStreamOpts && !req.jsonMode -> DowngradeStep(
+                nextReq = req.copy(includeUsage = false),
+                strippedReasoning = strippedReasoning,
+                strippedStreamOpts = true,
+            )
+            else -> null
+        }
+    }
+
+    /** 宽松提取 SSE chunk 的正文增量、外置思考字段（reasoning_content / reasoning）及 usage 统计 */
+    private fun extractSseChunk(data: String): SseChunk = try {
         val obj = json.parseToJsonElement(data).jsonObject
         val choice0 = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val delta = choice0?.get("delta") as? JsonObject
-        when (val c = delta?.get("content")) {
-            is JsonPrimitive -> if (c.isString || c.content != "null") c.content else ""
+        val content = primitiveStr(delta?.get("content"))
+        val reasoning = primitiveStr(delta?.get("reasoning_content"))
+            .ifEmpty { primitiveStr(delta?.get("reasoning")) }
+        val usageObj = obj["usage"] as? JsonObject
+        val usage = if (usageObj != null) {
+            val pt = (usageObj["prompt_tokens"] as? JsonPrimitive)?.intOrNull
+                ?: (usageObj["input_tokens"] as? JsonPrimitive)?.intOrNull ?: 0
+            val ct = (usageObj["completion_tokens"] as? JsonPrimitive)?.intOrNull
+                ?: (usageObj["output_tokens"] as? JsonPrimitive)?.intOrNull ?: 0
+            val tt = (usageObj["total_tokens"] as? JsonPrimitive)?.intOrNull ?: (pt + ct)
+            if (pt > 0 || ct > 0 || tt > 0) SseUsage(pt, ct, tt) else null
+        } else null
+        SseChunk(content = content, reasoning = reasoning, usage = usage)
+    } catch (e: Exception) {
+        SseChunk()
+    }
+
+    private fun primitiveStr(el: kotlinx.serialization.json.JsonElement?): String =
+        when (el) {
+            is JsonPrimitive -> if (el.isString || el.content != "null") el.content else ""
             else -> ""
         }
-    } catch (e: Exception) {
-        ""
-    }
 
     private fun friendlyHttp(code: Int, body: String): String = when (code) {
         401, 403 -> "API Key 无效或无权限"

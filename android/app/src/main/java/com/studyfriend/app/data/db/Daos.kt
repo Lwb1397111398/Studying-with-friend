@@ -806,3 +806,283 @@ fun computeStreak(days: Set<String>, today: java.time.LocalDate): Int {
     }
     return streak
 }
+
+// =====================================================================
+// 第 3 期新增查询投影与 DAO（recall_records / ai_usage_logs / search_fts / 闭环聚合）
+// =====================================================================
+
+data class AiUsageSummaryRow(
+    val calls: Int,
+    val promptTokens: Long,
+    val completionTokens: Long,
+    val totalTokens: Long,
+    val totalCostCny: Double,
+)
+
+data class SearchFtsHit(
+    val bookId: Long,
+    val chapterId: Long,
+    val paraIdx: Int,
+    val elemType: String,
+    val targetId: Long,
+    val bookTitle: String,
+    val title: String,
+    val snippet: String,
+)
+
+data class DoubtWithBookRow(
+    val id: Long,
+    val bookId: Long,
+    val bookTitle: String,
+    val chapterId: Long,
+    val chapterTitle: String,
+    val paraId: Long,
+    val paraIdx: Int,
+    val quote: String,
+    val text: String,
+    val createdAt: Long,
+    val resolved: Boolean,
+    val resolvedAt: Long?,
+    val aiAnswer: String?,
+)
+
+data class AttemptStatsRow(
+    val total: Int,
+    val correctCount: Int,
+    val partialCount: Int,
+    val wrongCount: Int,
+)
+
+data class PrevChapterGistRow(
+    val idx: Int,
+    val title: String,
+    val gist: String,
+    val level: Int,
+)
+
+data class ChapterTermsBookRow(
+    val bookId: Long,
+    val bookTitle: String,
+    val bookAuthor: String,
+    val bookSubject: String,
+    val chapterId: Long,
+    val chapterTitle: String,
+    val chapterIdx: Int,
+    val keyTermsJson: String,
+)
+
+@Dao
+interface RecallRecordDao {
+    @Insert
+    suspend fun insert(record: RecallRecordEntity): Long
+
+    @Insert
+    suspend fun insertAll(records: List<RecallRecordEntity>)
+
+    @Query("SELECT * FROM recall_records WHERE chapterId = :chapterId ORDER BY createdAt DESC, id DESC")
+    suspend fun byChapterOnce(chapterId: Long): List<RecallRecordEntity>
+
+    @Query("SELECT * FROM recall_records WHERE chapterId = :chapterId ORDER BY createdAt DESC, id DESC")
+    fun byChapterFlow(chapterId: Long): Flow<List<RecallRecordEntity>>
+
+    @Query("SELECT * FROM recall_records WHERE chapterId = :chapterId ORDER BY createdAt DESC, id DESC LIMIT 1")
+    suspend fun latestByChapter(chapterId: Long): RecallRecordEntity?
+
+    @Query("SELECT * FROM recall_records WHERE bookId = :bookId ORDER BY createdAt ASC, id ASC")
+    suspend fun byBookOnce(bookId: Long): List<RecallRecordEntity>
+
+    @Query("SELECT * FROM recall_records ORDER BY createdAt DESC, id DESC LIMIT :limit")
+    suspend fun recentOnce(limit: Int = 50): List<RecallRecordEntity>
+
+    @Query("SELECT * FROM recall_records ORDER BY createdAt DESC, id DESC")
+    fun recentFlow(): Flow<List<RecallRecordEntity>>
+
+    @Query("SELECT * FROM recall_records ORDER BY id ASC")
+    suspend fun allOnce(): List<RecallRecordEntity>
+
+    @Query("SELECT COUNT(*) FROM recall_records")
+    suspend fun countAll(): Int
+
+    @Query("SELECT AVG(score) FROM recall_records")
+    suspend fun avgScoreAll(): Double?
+
+    @Query("DELETE FROM recall_records")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface AiUsageDao {
+    @Insert
+    suspend fun insert(usage: AiUsageEntity): Long
+
+    @Insert
+    suspend fun insertAll(list: List<AiUsageEntity>)
+
+    @Query("SELECT * FROM ai_usage_logs ORDER BY createdAt DESC, id DESC")
+    suspend fun allOnce(): List<AiUsageEntity>
+
+    @Query("SELECT * FROM ai_usage_logs ORDER BY createdAt DESC, id DESC LIMIT 200")
+    fun recentFlow(): Flow<List<AiUsageEntity>>
+
+    @Query(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(promptTokens), 0) AS promptTokens, " +
+            "COALESCE(SUM(completionTokens), 0) AS completionTokens, " +
+            "COALESCE(SUM(totalTokens), 0) AS totalTokens, " +
+            "COALESCE(SUM(costCny), 0.0) AS totalCostCny FROM ai_usage_logs",
+    )
+    fun summaryFlow(): Flow<AiUsageSummaryRow>
+
+    @Query(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(promptTokens), 0) AS promptTokens, " +
+            "COALESCE(SUM(completionTokens), 0) AS completionTokens, " +
+            "COALESCE(SUM(totalTokens), 0) AS totalTokens, " +
+            "COALESCE(SUM(costCny), 0.0) AS totalCostCny FROM ai_usage_logs",
+    )
+    suspend fun summaryOnce(): AiUsageSummaryRow
+
+    @Query("DELETE FROM ai_usage_logs")
+    suspend fun clearAll()
+}
+
+@Dao
+interface SearchFtsDao {
+    @Insert
+    suspend fun insertAll(entries: List<SearchFtsEntity>)
+
+    @Query("DELETE FROM search_fts WHERE bookId = :bookId")
+    suspend fun deleteByBook(bookId: Long)
+
+    @Query("DELETE FROM search_fts")
+    suspend fun deleteAll()
+
+    @Query(
+        "SELECT bookId, chapterId, paraIdx, elemType, targetId, bookTitle, title, snippet " +
+            "FROM search_fts WHERE search_fts MATCH :matchQuery LIMIT :limit",
+    )
+    suspend fun searchAll(matchQuery: String, limit: Int = 80): List<SearchFtsHit>
+
+    @Query(
+        "SELECT bookId, chapterId, paraIdx, elemType, targetId, bookTitle, title, snippet " +
+            "FROM search_fts WHERE bookId = :bookId AND search_fts MATCH :matchQuery LIMIT :limit",
+    )
+    suspend fun searchByBook(bookId: Long, matchQuery: String, limit: Int = 80): List<SearchFtsHit>
+
+    @Query("SELECT COUNT(*) FROM search_fts")
+    suspend fun countAll(): Int
+
+    @Query("SELECT DISTINCT bookId FROM search_fts")
+    suspend fun indexedBookIds(): List<Long>
+}
+
+@Dao
+interface StudyLoopDao {
+    @Query("UPDATE books SET subject = :subject, updatedAt = :updatedAt WHERE id = :bookId")
+    suspend fun updateBookSubject(bookId: Long, subject: String, updatedAt: Long)
+
+    @Query("SELECT subject FROM books WHERE id = :bookId LIMIT 1")
+    suspend fun bookSubject(bookId: Long): String?
+
+    @Query(
+        "UPDATE para_memos SET resolved = :resolved, resolvedAt = :resolvedAt, " +
+            "aiAnswer = COALESCE(:aiAnswer, aiAnswer) WHERE id = :id",
+    )
+    suspend fun resolveDoubt(id: Long, resolved: Boolean, resolvedAt: Long?, aiAnswer: String?)
+
+    @Query("UPDATE para_memos SET aiAnswer = :aiAnswer WHERE id = :id")
+    suspend fun saveDoubtAnswer(id: Long, aiAnswer: String)
+
+    @Query("SELECT * FROM para_memos WHERE id = :id LIMIT 1")
+    suspend fun memoById(id: Long): ParaMemoEntity?
+
+    @Query(
+        "SELECT pm.id, pm.bookId, b.title AS bookTitle, pm.chapterId, c.title AS chapterTitle, " +
+            "pm.paraId, pm.paraIdx, pm.quote, pm.text, pm.createdAt, pm.resolved, pm.resolvedAt, pm.aiAnswer " +
+            "FROM para_memos pm " +
+            "JOIN books b ON b.id = pm.bookId " +
+            "JOIN chapters c ON c.id = pm.chapterId " +
+            "WHERE pm.kind = 'doubt' " +
+            "ORDER BY pm.resolved ASC, pm.createdAt DESC, pm.id DESC",
+    )
+    fun allDoubtsWithBookFlow(): Flow<List<DoubtWithBookRow>>
+
+    @Query(
+        "SELECT pm.id, pm.bookId, b.title AS bookTitle, pm.chapterId, c.title AS chapterTitle, " +
+            "pm.paraId, pm.paraIdx, pm.quote, pm.text, pm.createdAt, pm.resolved, pm.resolvedAt, pm.aiAnswer " +
+            "FROM para_memos pm " +
+            "JOIN books b ON b.id = pm.bookId " +
+            "JOIN chapters c ON c.id = pm.chapterId " +
+            "WHERE pm.kind = 'doubt' " +
+            "ORDER BY pm.resolved ASC, pm.createdAt DESC, pm.id DESC",
+    )
+    suspend fun allDoubtsWithBookOnce(): List<DoubtWithBookRow>
+
+    @Query(
+        "SELECT * FROM para_memos WHERE bookId = :bookId AND kind = 'doubt' AND resolved = 0 " +
+            "ORDER BY paraIdx ASC, id ASC",
+    )
+    suspend fun unresolvedDoubtsByBookOnce(bookId: Long): List<ParaMemoEntity>
+
+    @Query("SELECT * FROM review_items WHERE refKey = :refKey LIMIT 1")
+    suspend fun reviewItemByRefKey(refKey: String): ReviewItemEntity?
+
+    @Query("SELECT * FROM review_items WHERE chapterId = :chapterId AND itemType = 'WRONG' AND refKey = :refKey LIMIT 1")
+    suspend fun reviewItemByChapterRef(chapterId: Long, refKey: String): ReviewItemEntity?
+
+    @Query("UPDATE review_items SET done = :done WHERE chapterId = :chapterId AND itemType = 'WRONG' AND refKey = :refKey")
+    suspend fun markWrongItemDoneByChapter(chapterId: Long, refKey: String, done: Boolean)
+
+    @Query("UPDATE review_items SET done = :done WHERE refKey = :refKey")
+    suspend fun markWrongItemDone(refKey: String, done: Boolean)
+
+    @Query("SELECT COUNT(*) FROM review_items WHERE itemType = 'WRONG' AND done = 0")
+    suspend fun pendingWrongCount(): Int
+
+    @Query(
+        "SELECT * FROM quiz_attempts WHERE chapterId = :chapterId AND qIndex = :questionIndex " +
+            "ORDER BY createdAt DESC, id DESC LIMIT 1",
+    )
+    suspend fun latestAttemptForQuestion(chapterId: Long, questionIndex: Int): QuizAttemptEntity?
+
+    @Query(
+        "SELECT qa.* FROM quiz_attempts qa JOIN chapters c ON c.id = qa.chapterId " +
+            "WHERE c.bookId = :bookId ORDER BY qa.createdAt ASC, qa.id ASC",
+    )
+    suspend fun attemptsByBookOnce(bookId: Long): List<QuizAttemptEntity>
+
+    @Query(
+        "SELECT COUNT(*) AS total, " +
+            "COALESCE(SUM(CASE WHEN verdict = 'CORRECT' THEN 1 ELSE 0 END), 0) AS correctCount, " +
+            "COALESCE(SUM(CASE WHEN verdict = 'PARTIAL' THEN 1 ELSE 0 END), 0) AS partialCount, " +
+            "COALESCE(SUM(CASE WHEN verdict = 'WRONG' THEN 1 ELSE 0 END), 0) AS wrongCount " +
+            "FROM quiz_attempts",
+    )
+    suspend fun attemptStatsOnce(): AttemptStatsRow
+
+    @Query(
+        "SELECT idx, title, gist, level FROM chapters " +
+            "WHERE bookId = :bookId AND idx < :beforeIdx AND level = 1 AND gist IS NOT NULL " +
+            "ORDER BY idx ASC",
+    )
+    suspend fun prevChapterGists(bookId: Long, beforeIdx: Int): List<PrevChapterGistRow>
+
+    @Query(
+        "SELECT c.bookId, b.title AS bookTitle, b.author AS bookAuthor, b.subject AS bookSubject, " +
+            "c.id AS chapterId, c.title AS chapterTitle, c.idx AS chapterIdx, c.keyTermsJson " +
+            "FROM chapters c " +
+            "JOIN books b ON b.id = c.bookId " +
+            "WHERE c.keyTermsJson IS NOT NULL AND c.keyTermsJson LIKE '%' || :termQuery || '%'",
+    )
+    suspend fun searchTermsCrossBook(termQuery: String): List<ChapterTermsBookRow>
+
+    @Query("SELECT ca.* FROM chapter_assets ca JOIN chapters c ON c.id = ca.chapterId WHERE c.bookId = :bookId ORDER BY c.idx ASC")
+    suspend fun assetsByBookOnce(bookId: Long): List<ChapterAssetEntity>
+
+    @Query("SELECT pn.* FROM para_notes pn JOIN chapters c ON c.id = pn.chapterId WHERE c.bookId = :bookId ORDER BY c.idx ASC, pn.id ASC")
+    suspend fun notesByBookOnce(bookId: Long): List<ParaNoteEntity>
+
+    @Query("SELECT * FROM para_memos WHERE bookId = :bookId ORDER BY chapterId ASC, paraIdx ASC, id ASC")
+    suspend fun memosByBookOnce(bookId: Long): List<ParaMemoEntity>
+
+    @Query("SELECT * FROM qa_history WHERE bookId = :bookId ORDER BY createdAt DESC, id DESC")
+    suspend fun qaByBookOnce(bookId: Long): List<QaHistoryEntity>
+}

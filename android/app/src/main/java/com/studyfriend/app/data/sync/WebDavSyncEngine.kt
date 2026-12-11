@@ -12,6 +12,7 @@ import com.studyfriend.app.data.db.ParaMemoEntity
 import com.studyfriend.app.data.db.ParaNoteEntity
 import com.studyfriend.app.data.db.ParagraphEntity
 import com.studyfriend.app.data.db.QaHistoryEntity
+import com.studyfriend.app.data.db.RecallRecordEntity
 import com.studyfriend.app.data.db.QuizAttemptEntity
 import com.studyfriend.app.data.db.ReadingStatEntity
 import com.studyfriend.app.data.db.ReviewItemEntity
@@ -378,6 +379,7 @@ class WebDavSyncEngine(
         val bookmarks: List<BookmarkEntity>,
         val qaHistory: List<QaHistoryEntity>,
         val paraMemos: List<ParaMemoEntity>,
+        val recallRecords: List<RecallRecordEntity>,
         val content: RemoteBookContent,
         val state: RemoteBookState,
         val entry: BookManifestEntry,
@@ -397,6 +399,7 @@ class WebDavSyncEngine(
         val allBookmarks = dao.allBookmarks().groupBy { it.bookId }
         val allQa = dao.allQaHistory().groupBy { it.bookId }
         val allMemos = dao.allParaMemos().groupBy { it.bookId }
+        val allRecalls = db.recallRecordDao().allOnce().groupBy { it.bookId }
         val allStats = dao.allReadingStats().groupBy { it.bookId }
 
         val byKey = linkedMapOf<String, LocalBookBundle>()
@@ -417,6 +420,7 @@ class WebDavSyncEngine(
             val bookBookmarks = allBookmarks[book.id].orEmpty()
             val bookQa = allQa[book.id].orEmpty()
             val bookMemos = allMemos[book.id].orEmpty()
+            val bookRecalls = allRecalls[book.id].orEmpty()
             val bookStats = allStats[book.id].orEmpty()
             val bookFigs = db.figureDao().byBookOnce(book.id)
 
@@ -514,6 +518,7 @@ class WebDavSyncEngine(
                 paraNotes = syncNotes,
                 chapterAssets = syncAssets,
                 figures = syncFigs,
+                subject = book.subject,
             )
 
             // 构造章节进度（对比基线保稳定时间戳，并与 SyncMerger 排序完全对齐）
@@ -542,7 +547,17 @@ class WebDavSyncEngine(
 
             val syncMemos = bookMemos.mapNotNull { m ->
                 val chIdx = chIdxById[m.chapterId] ?: return@mapNotNull null
-                SyncMemo(chIdx, m.paraIdx, m.quote, m.text, m.createdAt, m.kind)
+                SyncMemo(
+                    chapterIdx = chIdx,
+                    paraIdx = m.paraIdx,
+                    quote = m.quote,
+                    text = m.text,
+                    createdAt = m.createdAt,
+                    kind = m.kind,
+                    resolved = m.resolved,
+                    resolvedAt = m.resolvedAt,
+                    aiAnswer = m.aiAnswer,
+                )
             }.sortedWith(compareByDescending<SyncMemo> { it.createdAt }.thenBy { it.chapterIdx }.thenBy { it.paraIdx })
             val curMemoKeys = syncMemos.map {
                 SyncBookKey.memoKey(it.chapterIdx, it.paraIdx, it.kind, it.createdAt, it.quote)
@@ -557,7 +572,7 @@ class WebDavSyncEngine(
 
             val syncQa = bookQa.mapNotNull { q ->
                 val chIdx = if (q.chapterId in chIdsSet) chIdxById[q.chapterId] ?: -1 else -1
-                SyncQa(chIdx, q.chapterTitle, q.question, q.answer, q.createdAt)
+                SyncQa(chIdx, q.chapterTitle, q.question, q.answer, q.createdAt, q.quote, q.myGuess)
             }.sortedWith(compareByDescending<SyncQa> { it.createdAt }.thenBy { it.chapterIdx }).take(50)
             val syncAttempts = bookAttempts.mapNotNull { a ->
                 val chIdx = chIdxById[a.chapterId] ?: return@mapNotNull null
@@ -576,8 +591,22 @@ class WebDavSyncEngine(
                     fsrsStability = r.fsrsStability,
                     fsrsDifficulty = r.fsrsDifficulty,
                     fsrsLastReviewAt = r.fsrsLastReviewAt,
+                    refKey = r.refKey,
                 )
             }.sortedWith(compareBy<SyncReviewItem> { it.chapterIdx }.thenBy { it.itemType }.thenBy { it.title })
+            val syncRecalls = bookRecalls.mapNotNull { rec ->
+                val chIdx = chIdxById[rec.chapterId] ?: return@mapNotNull null
+                SyncRecallRecord(
+                    chapterIdx = chIdx,
+                    recallText = rec.recallText,
+                    score = rec.score,
+                    grade = rec.grade,
+                    coveredJson = rec.coveredJson,
+                    missedJson = rec.missedJson,
+                    feedback = rec.feedback,
+                    createdAt = rec.createdAt,
+                )
+            }.sortedWith(compareByDescending<SyncRecallRecord> { it.createdAt }.thenBy { it.chapterIdx })
 
             // 计算本机当前阅读分钟在 deviceId 名下的累计额，并保留基线中的其他设备份额以保证 stateHash 幂等
             val statsMapRaw = linkedMapOf<String, MutableMap<String, Int>>()
@@ -612,6 +641,7 @@ class WebDavSyncEngine(
                 qaHistory = syncQa,
                 quizAttempts = syncAttempts,
                 reviewItems = syncReviews,
+                recallRecords = syncRecalls,
                 readingStats = statsMap,
                 deletedBookmarks = delBookmarks,
                 deletedMemos = delMemos,
@@ -641,6 +671,7 @@ class WebDavSyncEngine(
                 bookmarks = bookBookmarks,
                 qaHistory = bookQa,
                 paraMemos = bookMemos,
+                recallRecords = bookRecalls,
                 content = content,
                 state = state,
                 entry = entry,
@@ -672,6 +703,7 @@ class WebDavSyncEngine(
                 updatedAt = maxOf(content.contentUpdatedAt, state.bookUpdatedAt),
                 lastReadChapterId = null,
                 lastReadAt = state.lastReadAt,
+                subject = content.subject,
             ),
         )
 
@@ -809,6 +841,9 @@ class WebDavSyncEngine(
                     text = m.text,
                     createdAt = m.createdAt,
                     kind = m.kind,
+                    resolved = m.resolved,
+                    resolvedAt = m.resolvedAt,
+                    aiAnswer = m.aiAnswer,
                 ),
             )
         }
@@ -824,6 +859,8 @@ class WebDavSyncEngine(
                     question = q.question,
                     answer = q.answer,
                     createdAt = q.createdAt,
+                    quote = q.quote,
+                    myGuess = q.myGuess,
                 ),
             )
         }
@@ -859,9 +896,27 @@ class WebDavSyncEngine(
                 fsrsStability = r.fsrsStability,
                 fsrsDifficulty = r.fsrsDifficulty,
                 fsrsLastReviewAt = r.fsrsLastReviewAt,
+                refKey = r.refKey,
             )
         }
         if (reviewEntities.isNotEmpty()) db.reviewItemDao().insertAll(reviewEntities)
+
+        // 插入合书复述记录
+        val recallEntities = state.recallRecords.mapNotNull { rec ->
+            val chId = chapterIdByIdx[rec.chapterIdx] ?: return@mapNotNull null
+            RecallRecordEntity(
+                bookId = newBookId,
+                chapterId = chId,
+                recallText = rec.recallText,
+                score = rec.score,
+                grade = rec.grade,
+                coveredJson = rec.coveredJson,
+                missedJson = rec.missedJson,
+                feedback = rec.feedback,
+                createdAt = rec.createdAt,
+            )
+        }
+        if (recallEntities.isNotEmpty()) db.recallRecordDao().insertAll(recallEntities)
 
         // 插入阅读时长（总分钟 = 各设备份额之和）
         for ((day, devMap) in state.readingStats) {
@@ -912,6 +967,9 @@ class WebDavSyncEngine(
         warnings: MutableList<String>,
     ) = db.withTransaction {
         val bookId = localBundle.book.id
+        if (mergedContent.subject != localBundle.book.subject) {
+            db.studyLoopDao().updateBookSubject(bookId, mergedContent.subject, maxOf(localBundle.book.updatedAt, mergedContent.contentUpdatedAt))
+        }
         val chapterByIdx = localBundle.chapters.associateBy { it.idx }.toMutableMap()
         val paraByChAndIdx = localBundle.chapters.associate { ch ->
             ch.idx to localBundle.paragraphs.filter { it.chapterId == ch.id }.associateBy { it.idx }.toMutableMap()
@@ -1122,7 +1180,8 @@ class WebDavSyncEngine(
         }
         for (m in mergedState.memos) {
             val k = SyncBookKey.memoKey(m.chapterIdx, m.paraIdx, m.kind, m.createdAt, m.quote)
-            if (k !in localMemoMap) {
+            val existing = localMemoMap[k]
+            if (existing == null) {
                 val ch = chapterByIdx[m.chapterIdx] ?: continue
                 val mappedParaId = paraByChAndIdx[m.chapterIdx]?.get(m.paraIdx)?.id ?: -1L
                 db.paraMemoDao().insert(
@@ -1135,8 +1194,17 @@ class WebDavSyncEngine(
                         text = m.text,
                         createdAt = m.createdAt,
                         kind = m.kind,
+                        resolved = m.resolved,
+                        resolvedAt = m.resolvedAt,
+                        aiAnswer = m.aiAnswer,
                     ),
                 )
+            } else if (
+                existing.resolved != m.resolved ||
+                existing.resolvedAt != m.resolvedAt ||
+                existing.aiAnswer != m.aiAnswer
+            ) {
+                db.studyLoopDao().resolveDoubt(existing.id, m.resolved, m.resolvedAt, m.aiAnswer)
             }
         }
 
@@ -1158,6 +1226,8 @@ class WebDavSyncEngine(
                         question = q.question,
                         answer = q.answer,
                         createdAt = q.createdAt,
+                        quote = q.quote,
+                        myGuess = q.myGuess,
                     ),
                 )
                 qaInserted = true
@@ -1210,6 +1280,7 @@ class WebDavSyncEngine(
                     fsrsStability = r.fsrsStability,
                     fsrsDifficulty = r.fsrsDifficulty,
                     fsrsLastReviewAt = r.fsrsLastReviewAt,
+                    refKey = r.refKey,
                 )
             } else if (
                 existing.intervalIdx != r.intervalIdx ||
@@ -1233,6 +1304,31 @@ class WebDavSyncEngine(
             }
         }
         if (toInsertReviews.isNotEmpty()) db.reviewItemDao().insertAll(toInsertReviews)
+
+        // 10b. 合书复述记录补插
+        val localRecallKeys = localBundle.recallRecords.mapNotNull { rec ->
+            val cIdx = chIdxByIdLocal[rec.chapterId] ?: return@mapNotNull null
+            SyncBookKey.recallKey(cIdx, rec.createdAt, rec.recallText)
+        }.toSet()
+        val toInsertRecalls = mutableListOf<RecallRecordEntity>()
+        for (rec in mergedState.recallRecords) {
+            val k = SyncBookKey.recallKey(rec.chapterIdx, rec.createdAt, rec.recallText)
+            if (k !in localRecallKeys) {
+                val ch = chapterByIdx[rec.chapterIdx] ?: continue
+                toInsertRecalls += RecallRecordEntity(
+                    bookId = bookId,
+                    chapterId = ch.id,
+                    recallText = rec.recallText,
+                    score = rec.score,
+                    grade = rec.grade,
+                    coveredJson = rec.coveredJson,
+                    missedJson = rec.missedJson,
+                    feedback = rec.feedback,
+                    createdAt = rec.createdAt,
+                )
+            }
+        }
+        if (toInsertRecalls.isNotEmpty()) db.recallRecordDao().insertAll(toInsertRecalls)
 
         // 11. 阅读时长落库（总分钟 = 各设备份额之和）
         for ((day, devMap) in mergedState.readingStats) {

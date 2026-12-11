@@ -41,7 +41,7 @@ class OverviewPlanner(
         // 主力角色档案（2026-11-15 多模型轮）：总览固定走主力
         val llm = settings.resolveLlm(LlmRole.MAIN)
             ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
-        val systemPrompt = PromptLoader.load(context, PROMPT_OVERVIEW)
+        val systemPrompt = PromptLoader.load(context, PROMPT_OVERVIEW, book.subject)
 
         // 输入只收已总结章（promptVersion 匹配且 summaryMd 非空）：
         // 先用 byBookFlow 投影过滤候选（几百章大书也只对候选逐章查资产，≤20 次，计划 §2.5）
@@ -111,6 +111,11 @@ class OverviewPlanner(
         source = "全书总览",
         temperature = 0.5,
         reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
+        profileId = llm.profileId,
+        profileName = llm.profileName,
+        rpmLimit = llm.rpmLimit,
+        inputPricePerMillion = llm.inputPricePerMillion,
+        outputPricePerMillion = llm.outputPricePerMillion,
         // 推理型模型的思考 token 计入 max_tokens：三件套输出长，预算须给足
         maxTokens = AiBudgets.OUTPUT_TOKENS_PLANNER,
         messages = listOf(AiMessage("system", systemPrompt), AiMessage("user", userJson)),

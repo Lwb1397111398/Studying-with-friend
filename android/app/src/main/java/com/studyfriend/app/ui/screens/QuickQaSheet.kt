@@ -152,7 +152,7 @@ internal fun QuickQaContent(
                 resolve = {
                     val prepared = withContext(Dispatchers.IO) {
                         val llm = app.settingsRepo.resolveLlm(LlmRole.NOTE)
-                        if (llm == null) null else llm to PromptLoader.load(app, "quick_qa")
+                        if (llm == null) null else llm to PromptLoader.load(app, "quick_qa", ctx.subject)
                     } ?: return@runStreamingAiChat null
                     val (llm, systemPrompt) = prepared
                     ChatRequest(
@@ -163,12 +163,17 @@ internal fun QuickQaContent(
                         maxTokens = 4000,
                         source = "随手问",
                         reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
+                        profileId = llm.profileId,
+                        profileName = llm.profileName,
+                        rpmLimit = llm.rpmLimit,
+                        inputPricePerMillion = llm.inputPricePerMillion,
+                        outputPricePerMillion = llm.outputPricePerMillion,
                         messages = QuickQa.messages(systemPrompt, ctx, currentHistory, question, myGuess),
                     )
                 },
                 onState = { streamState = it },
                 onComplete = { result ->
-                    history = history + QuickQa.Turn(question, result)
+                    history = history + QuickQa.Turn(question, result, myGuess = myGuess)
                     if (ctx.bookId >= 0) {
                         app.appScope.launch {
                             val dao = app.database.qaHistoryDao()
@@ -180,6 +185,8 @@ internal fun QuickQaContent(
                                     question = question,
                                     answer = result,
                                     createdAt = System.currentTimeMillis(),
+                                    quote = ctx.selection.take(300),
+                                    myGuess = myGuess?.trim().orEmpty().take(500),
                                 ),
                             )
                             dao.trim(ctx.bookId, keep = QA_HISTORY_KEEP)
@@ -312,6 +319,15 @@ internal fun QuickQaContent(
                         textAlign = TextAlign.End,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (!turn.myGuess.isNullOrBlank()) {
+                        Text(
+                            "我的理解：${turn.myGuess}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     Spacer(Modifier.height(4.dp))
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -449,6 +465,22 @@ private fun QaHistoryBody(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            if (row.quote.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "「${row.quote}」",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (row.myGuess.isNotBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "我的猜测：${row.myGuess}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 row.question,

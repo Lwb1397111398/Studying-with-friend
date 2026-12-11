@@ -381,13 +381,14 @@ private fun QuizPane(
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
     val db = app.database
+    val repo = remember { com.studyfriend.app.data.BookRepository(db, app.filesDir) }
     val scope = rememberCoroutineScope()
     val questions = remember(asset.quizJson) { QuizCodec.decode(asset.quizJson) }
     // 历史作答实时刷新：verdict 取每题最新一条（重生成清空后从新题重新积累）
     val attempts by db.quizAttemptDao().byChapterFlow(chapterId)
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val latestByIndex = remember(attempts) { attempts.groupBy { it.qIndex }.mapValues { it.value.last() } }
-    // M4b 讲解卡的自测题（讲解自问，不落库）
+    // M4b 讲解卡的自测题（讲解自问，与错题本/FSRS 闭环打通）
     // lint 误报：lambda 内有显式 value 赋值，但规则对带 keys 重载的顶层赋值不识别（嵌套 collect 形态才识别）
     @Suppress("ProduceStateDoesNotAssignValue")
     val selfQuestions by produceState<List<CheckQuestion>>(emptyList(), chapterId) {
@@ -404,15 +405,30 @@ private fun QuizPane(
                 qIndex = qIndex,
                 question = q,
                 latestVerdict = latestByIndex[qIndex]?.verdict,
-                onAnswer = { answer, verdict ->
+                onAnswer = { answer, verdict, aiFeedback ->
                     scope.launch {
-                        db.quizAttemptDao().insert(
-                            QuizAttemptEntity(
-                                chapterId = chapterId, qIndex = qIndex, answer = answer,
-                                verdict = verdict, feedback = q.explain.takeIf { it.isNotBlank() },
-                                createdAt = System.currentTimeMillis(),
-                            ),
-                        )
+                        val ch = withContext(Dispatchers.IO) { db.chapterDao().byIdOnce(chapterId) }
+                        if (ch != null) {
+                            repo.recordQuizOutcomeAndSyncFsrs(
+                                bookId = ch.bookId,
+                                chapterId = chapterId,
+                                chapterTitle = ch.title,
+                                qIndex = qIndex,
+                                questionText = q.q,
+                                answer = answer,
+                                verdict = verdict,
+                                feedback = aiFeedback?.takeIf { it.isNotBlank() } ?: q.explain.takeIf { it.isNotBlank() },
+                                source = "SUMMARY",
+                            )
+                        } else {
+                            db.quizAttemptDao().insert(
+                                QuizAttemptEntity(
+                                    chapterId = chapterId, qIndex = qIndex, answer = answer,
+                                    verdict = verdict, feedback = aiFeedback ?: q.explain.takeIf { it.isNotBlank() },
+                                    createdAt = System.currentTimeMillis(),
+                                ),
+                            )
+                        }
                     }
                 },
                 onOpenSettings = onOpenSettings,
@@ -424,15 +440,30 @@ private fun QuizPane(
         selfQuestions.forEachIndexed { i, sq ->
             SelfCheckCard(i, sq, onAnswer = { answer, verdict ->
                 scope.launch {
-                    db.quizAttemptDao().insert(
-                        QuizAttemptEntity(
+                    val ch = withContext(Dispatchers.IO) { db.chapterDao().byIdOnce(chapterId) }
+                    if (ch != null) {
+                        repo.recordQuizOutcomeAndSyncFsrs(
+                            bookId = ch.bookId,
                             chapterId = chapterId,
+                            chapterTitle = ch.title,
                             qIndex = DbValues.NOTE_Q_BASE + i,
-                            answer = answer, verdict = verdict, feedback = null,
-                            createdAt = System.currentTimeMillis(),
+                            questionText = sq.q,
+                            answer = answer,
+                            verdict = verdict,
+                            feedback = null,
                             source = "NOTE",
-                        ),
-                    )
+                        )
+                    } else {
+                        db.quizAttemptDao().insert(
+                            QuizAttemptEntity(
+                                chapterId = chapterId,
+                                qIndex = DbValues.NOTE_Q_BASE + i,
+                                answer = answer, verdict = verdict, feedback = null,
+                                createdAt = System.currentTimeMillis(),
+                                source = "NOTE",
+                            ),
+                        )
+                    }
                 }
             })
         }
@@ -484,14 +515,29 @@ private fun RecallPane(
     modifier: Modifier = Modifier,
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
+    val db = app.database
+    val repo = remember { com.studyfriend.app.data.BookRepository(db, app.filesDir) }
     val scope = rememberCoroutineScope()
     var claim by rememberSaveable { mutableStateOf("") }
     var support by rememberSaveable { mutableStateOf("") }
     var belief by rememberSaveable { mutableStateOf("") }
     var judging by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<QuizJudgeResult?>(null) }
+    var savedRecord by remember { mutableStateOf<com.studyfriend.app.data.db.RecallRecordEntity?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var keyIssue by remember { mutableStateOf(false) }
+
+    LaunchedEffect(asset.chapterId) {
+        val latest = withContext(Dispatchers.IO) { db.recallRecordDao().latestByChapter(asset.chapterId) }
+        if (latest != null) {
+            savedRecord = latest
+            if (result == null && latest.feedback.isNotBlank()) {
+                val cov = runCatching { kotlinx.serialization.json.Json.decodeFromString<List<String>>(latest.coveredJson) }.getOrDefault(emptyList())
+                val miss = runCatching { kotlinx.serialization.json.Json.decodeFromString<List<String>>(latest.missedJson) }.getOrDefault(emptyList())
+                result = QuizJudgeResult(covered = cov, missing = miss, advice = latest.feedback)
+            }
+        }
+    }
 
     fun runJudge() {
         judging = true
@@ -499,10 +545,22 @@ private fun RecallPane(
         keyIssue = false
         scope.launch {
             try {
-                result = RecallJudge.judge(
-                    app.settingsRepo, app, asset.summaryMd,
-                    RecallJudge.buildRecall(claim, support, belief),
+                val recallText = RecallJudge.buildRecall(claim, support, belief)
+                val res = RecallJudge.judge(
+                    app.settingsRepo, app, asset.summaryMd, recallText,
                 )
+                result = res
+                val ch = withContext(Dispatchers.IO) { db.chapterDao().byIdOnce(asset.chapterId) }
+                if (ch != null) {
+                    savedRecord = withContext(Dispatchers.IO) {
+                        repo.saveRecallResultAndSyncFsrs(
+                            bookId = ch.bookId,
+                            chapterId = asset.chapterId,
+                            recallText = recallText,
+                            result = res,
+                        )
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: MissingKeyException) {
@@ -527,6 +585,18 @@ private fun RecallPane(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(10.dp),
+            )
+        }
+        savedRecord?.let { rec ->
+            val gradeLabel = when (rec.grade) {
+                DbValues.RECALL_GOOD -> "掌握较好"
+                DbValues.RECALL_PARTIAL -> "部分命中"
+                else -> "需再回顾"
+            }
+            Text(
+                "已入学习档案：${rec.score} 分（$gradeLabel）· 已联动本章复习排期",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
             )
         }
         if (result != null) {
@@ -647,7 +717,7 @@ private fun QuizCard(
     qIndex: Int,
     question: QuizQuestion,
     latestVerdict: String?,
-    onAnswer: (answer: String, verdict: String) -> Unit,
+    onAnswer: (answer: String, verdict: String, aiFeedback: String?) -> Unit,
     onOpenSettings: () -> Unit = {},
 ) {
     var expanded by rememberSaveable("quiz", qIndex.toString()) { mutableStateOf(false) }
@@ -716,10 +786,17 @@ private fun QuizCard(
                         Text("解析：${question.explain}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Text("对照解析，给自己一个评价：", style = MaterialTheme.typography.bodySmall)
+                    val aiSummary = judgeResult?.let { jr ->
+                        buildString {
+                            if (jr.covered.isNotEmpty()) append("答到：${jr.covered.joinToString("；")}。")
+                            if (jr.missing.isNotEmpty()) append("漏点：${jr.missing.joinToString("；")}。")
+                            if (jr.advice.isNotBlank()) append("建议：${jr.advice}")
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { onAnswer(answerText, "CORRECT") }) { Text("答对") }
-                        OutlinedButton(onClick = { onAnswer(answerText, "PARTIAL") }) { Text("模糊") }
-                        OutlinedButton(onClick = { onAnswer(answerText, "WRONG") }) { Text("答错") }
+                        Button(onClick = { onAnswer(answerText, "CORRECT", aiSummary) }) { Text("答对") }
+                        OutlinedButton(onClick = { onAnswer(answerText, "PARTIAL", aiSummary) }) { Text("模糊") }
+                        OutlinedButton(onClick = { onAnswer(answerText, "WRONG", aiSummary) }) { Text("答错") }
                     }
                     // 学习闭环轮：让搭子判卷（有作答才可判；结果就地展示）
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

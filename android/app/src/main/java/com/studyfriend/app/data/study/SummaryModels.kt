@@ -116,12 +116,13 @@ fun buildSummaryUserJson(
     paragraphs: List<ParagraphEntity>,
     noteByAnchorIdx: Map<Int, ParaNoteEntity>,
     learner: String? = null,
+    prevChapters: List<Pair<String, String>> = emptyList(),
 ): SummaryUserPack {
     repeat(TIERS.size) { tier ->
-        val s = buildUserJson(title, gist, terms, paragraphs, noteByAnchorIdx, tier, learner)
+        val s = buildUserJson(title, gist, terms, paragraphs, noteByAnchorIdx, tier, learner, prevChapters)
         if (s.json.length <= INPUT_BUDGET) return s
     }
-    return buildUserJson(title, gist, terms, paragraphs, noteByAnchorIdx, TIERS.size, learner)
+    return buildUserJson(title, gist, terms, paragraphs, noteByAnchorIdx, TIERS.size, learner, prevChapters)
 }
 
 /**
@@ -164,6 +165,7 @@ private fun buildUserJson(
     noteByAnchorIdx: Map<Int, ParaNoteEntity>,
     tier: Int,
     learner: String? = null,
+    prevChapters: List<Pair<String, String>> = emptyList(),
 ): SummaryUserPack {
     val spec = TIERS.getOrElse(tier) { Triple(80, null, 0) }
     var kept = 0
@@ -204,6 +206,16 @@ private fun buildUserJson(
         append("{\"title\":").append(jsonEsc(title))
         append(",\"gist\":").append(jsonEsc(gist.orEmpty()))
         append(",\"terms\":").append(jsonEsc(terms.joinToString("、")))
+        if (prevChapters.isNotEmpty() && tier < TIERS.size) {
+            val prevSlice = if (tier <= 1) prevChapters.takeLast(12) else prevChapters.takeLast(4)
+            append(",\"prev_chapters\":[")
+            prevSlice.forEachIndexed { idx, (chTitle, chGist) ->
+                if (idx > 0) append(',')
+                append("{\"title\":").append(jsonEsc(chTitle.take(40)))
+                    .append(",\"gist\":").append(jsonEsc(chGist.take(100))).append('}')
+            }
+            append(']')
+        }
         learner?.let { append(",\"learner\":").append(jsonEsc(it)) }
         append(",\"paragraphs\":[").append(entries.joinToString(",")).append("]}")
     }

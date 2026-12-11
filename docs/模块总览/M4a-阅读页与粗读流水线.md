@@ -36,30 +36,25 @@
 ## 入口文件
 
 ```
-ui/screens/ReadScreen.kt        阅读页 UI（沉浸/划词/伴读分栏渲染/翻页估算/位置恢复/听书跟随）
-ui/screens/ReadViewModel.kt     阅读页 ViewModel（Room 流编排/CompanionPane 状态/TTS 生命周期/写库与 AI 调度）
-ui/screens/ReadTools.kt         工具 chips 行 + 字号行距 Slider + 取词浮条
-ui/screens/ReadCards.kt         段落行渲染（SelectableText/高亮/图锚/听书淡染）+ 要点卡/讲解卡
-ui/screens/ChapterListScreen.kt 章目录页（P5 章节树 + 720dp 宽屏居中）
-ui/screens/ReadTocSheet.kt      目录+书签+批注抽屉（支持 isSidePanel 侧栏模式与 ModalBottomSheet）
-ui/screens/SearchScreen.kt      全书搜索页（720dp 宽屏居中）
-ui/screens/QuickQaSheet.kt      随手问流式问答（QuickQaContent 共用内容 + 侧栏内历史切屏）
-ui/screens/FigureGallery.kt     插图混排与全屏预览
-ui/screens/PageTurn.kt          B 形态翻页落点估算纯函数（估算+锚行首）
-ui/screens/FingerTraceGate.kt   指读闸门纯函数（划线锁定拦截/点按放行/双指放行，粘性到手势结束）
-ui/nav/AppNav.kt                BOOK/READ/SEARCH 路由（与 M0 共享）
-data/study/RoughReadPlanner.kt  粗读流水线 run() 入口
-data/study/RoughReadRunner.kt   粗读全局单例状态机
-data/study/BookAnalysisRunner.kt 一键分析全书：逐章「粗读→讲解→总结」+ 收尾全书总览编排 + BookAnalysisState 五态（逐章内联三段已抽共享 runChapterSteps，2026-11-29）
-data/study/ChapterAnalysisRunner.kt 一章到底：单章三件套串行 Runner + ChapterStepsOutcome + runChapterSteps 共享编排（2026-11-29）
-data/study/BookAnalysisScope.kt  一键分析跳章规则纯函数（正文起点/后置件剔除）
-ui/screens/ParaHeadings.kt       章内节标题判级纯函数（第X节/一、/（一）/1.）
-data/study/QuickQa.kt           随手问消息组装
-data/tts/TtsPlayer.kt           朗读控制状态机（正文听书；详见语音朗读模块总览）
-data/tts/AndroidTtsEngine.kt    系统 TTS 封装（详见语音朗读模块总览）
-data/tts/SherpaTtsEngine.kt     离线 TTS 引擎（详见语音朗读模块总览）
-data/tts/TtsModelManager.kt     离线模型下载管理（详见语音朗读模块总览）
-data/tts/TtsChunkCallback.java  sherpa JNI 回调（详见语音朗读模块总览）
+android/app/src/main/java/com/studyfriend/app/ui/screens/ReadScreen.kt        阅读页 UI（沉浸/划词/伴读分栏渲染/翻页估算/位置恢复/听书跟随/存疑集中解答弹窗）
+android/app/src/main/java/com/studyfriend/app/ui/screens/ReadViewModel.kt     阅读页 ViewModel（Room 流编排/CompanionPane 状态/TTS 生命周期/存疑销账/写库与 AI 调度）
+android/app/src/main/java/com/studyfriend/app/ui/screens/ReadMemos.kt         划词记一笔弹窗（批注与存疑均支持填写具体疑问，展示 AI 解答与销账状态）
+android/app/src/main/java/com/studyfriend/app/ui/screens/ReadTocSheet.kt      目录+书签+批注+存疑抽屉（存疑支持一键集中问 AI 与已弄懂销账）
+android/app/src/main/java/com/studyfriend/app/ui/screens/SearchScreen.kt      全要素跨书检索页（FTS4 搜索/法条案例索引/同词对照）
+android/app/src/main/java/com/studyfriend/app/ui/screens/QuickQaSheet.kt      随手问流式问答（历史补存 quote/myGuess 并显示原文与我的理解）
+android/app/src/main/java/com/studyfriend/app/ui/components/DoubtBatchSheet.kt 存疑一键集中问 AI 与销账弹窗
+android/app/src/main/java/com/studyfriend/app/data/study/QuickQa.kt           随手问消息组装（补书名/作者/已有讲解与居中选区截断）
+android/app/src/main/java/com/studyfriend/app/data/study/DoubtBatchAssistant.kt 存疑批量提问与 XML 解析落库
+android/app/src/main/java/com/studyfriend/app/data/study/LegalIndex.kt        法条引用继承与判例案号索引器
+android/app/src/main/java/com/studyfriend/app/data/study/SearchFtsIndexer.kt  全要素 FTS4 索引与查询器
+android/app/src/main/java/com/studyfriend/app/data/study/TermComparison.kt    跨书同词对照聚合
+android/app/src/main/java/com/studyfriend/app/data/study/RoughReadPlanner.kt  粗读流水线（按 books.subject 路由法学/社科/理工模板）
+android/app/src/main/assets/prompts/rough_read.txt
+android/app/src/main/assets/prompts/rough_read_humanities.txt
+android/app/src/main/assets/prompts/rough_read_stem.txt
+android/app/src/main/assets/prompts/quick_qa.txt
+android/app/src/main/assets/prompts/quick_qa_humanities.txt
+android/app/src/main/assets/prompts/quick_qa_stem.txt
 ```
 
 完整文件清单（含测试与纯函数）见下节「关键文件」。
@@ -162,5 +157,4 @@ test/.../FingerTraceGateTest.kt    8 例（指读闸门：点按低于阈值不�
 
 ## 最后更新
 
-2026-12-11 · 并发改造（老板诉求「最大并发可调」）：新增 `data/ai/AiConcurrency.kt`（共享许可池，1..10，默认 3）+ 设置页「AI 最大并发」；`BookAnalysisRunner` 由逐章串行改为**章级 N 路并行**（章内仍严格「粗读→讲解→总结」），与章内讲解单元/粗读块**共用同一许可池**，在途请求总量恒 ≤ 设置值（两层不会放大成 N×N）；`RoughReadPlanner` 块级由串行改为共享游标 worker 池（中断点仍取最小失败块序号、在途块跑完落库、取消照旧向上传播）；`BookAnalysisState.Running` 加 `activeChapters`，并行时卡片只报「并行 N 章 · 已完成 x/y」（单章子进度不再折算，避免来回跳）。并行=1 时逐字节退回旧的全串联行为。
-2026-12-11 · 第 2 期阅读页 ViewModel 下沉与平板伴读分栏：新建 `ReadViewModel.kt` 承接 Room 流/AI/TTS/伴读状态与写库；`ReadScreen.kt` 正文加 `ReadableWidthBox(700dp)` 限宽并对齐 `turnPage` 折行宽；宽屏 `≥840dp` 开启右侧 `380dp` 伴读分栏（`read_companion_pane`）同屏对照目录/`QuickQaContent`/`ReNoteContent`；`ChapterListScreen`、`SearchScreen` 适配 `720.dp` 居中排版。
+2026-12-11 · 第 3 期打通阅读存疑与全要素检索：① `MemoDraftDialog` 支持存疑填写疑问、`ReadTocSheet`/`ReadScreen` 接入 `DoubtBatchDialog` 一键集中问 AI 与已弄懂销账；② `QuickQa` 注入书名/作者/已有讲解与居中截断，`qa_history` 补存 `quote`/`myGuess` 并修追问记忆；③ `SearchScreen` 升级支持全要素 FTS4 搜索、法条案例索引（`LegalIndex`）与跨书同词对照（`TermComparison`）；④ 粗读与随手问按 `books.subject` 切换法学/社科/理工提示词。

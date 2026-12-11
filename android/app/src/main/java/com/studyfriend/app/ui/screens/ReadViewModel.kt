@@ -113,6 +113,10 @@ internal class ReadViewModel(
         private set
     var bookTitle by mutableStateOf("")
         private set
+    var bookAuthor by mutableStateOf("")
+        private set
+    var bookSubject by mutableStateOf(com.studyfriend.app.data.db.DbValues.SUBJECT_LAW)
+        private set
     var visionDonePages by mutableStateOf<Set<Int>>(emptySet())
         private set
 
@@ -164,6 +168,8 @@ internal class ReadViewModel(
         private set
     var previewFigure by mutableStateOf<FigureEntity?>(null)
         private set
+    var showDoubtBatch by mutableStateOf(false)
+        private set
 
     // ---- 正文听书 TTS 控制 ----
     private val ttsEngine = AndroidTtsEngine(app)
@@ -206,6 +212,8 @@ internal class ReadViewModel(
                 if (bid == null) {
                     siblings = emptyList()
                     bookTitle = ""
+                    bookAuthor = ""
+                    bookSubject = com.studyfriend.app.data.db.DbValues.SUBJECT_LAW
                     visionDonePages = emptySet()
                 } else {
                     if (lastMarkedBookId != bid) {
@@ -215,7 +223,10 @@ internal class ReadViewModel(
                     siblings = withContext(Dispatchers.IO) {
                         db.chapterDao().byBook(bid).filter { it.level == 1 }
                     }
-                    bookTitle = withContext(Dispatchers.IO) { db.bookDao().get(bid)?.title.orEmpty() }
+                    val b = withContext(Dispatchers.IO) { db.bookDao().get(bid) }
+                    bookTitle = b?.title.orEmpty()
+                    bookAuthor = b?.author.orEmpty()
+                    bookSubject = b?.subject ?: com.studyfriend.app.data.db.DbValues.SUBJECT_LAW
                     visionDonePages = withContext(Dispatchers.IO) { db.visionQueueDao().donePageNosByBook(bid).toSet() }
                 }
             }
@@ -420,6 +431,25 @@ internal class ReadViewModel(
                     createdAt = System.currentTimeMillis(),
                     kind = if (doubt) ParaMemoEntity.KIND_DOUBT else ParaMemoEntity.KIND_NOTE,
                 ),
+            )
+        }
+    }
+
+    fun openDoubtBatch() {
+        showDoubtBatch = true
+    }
+
+    fun dismissDoubtBatch() {
+        showDoubtBatch = false
+    }
+
+    fun resolveDoubt(id: Long, resolved: Boolean) {
+        app.appScope.launch {
+            db.studyLoopDao().resolveDoubt(
+                id = id,
+                resolved = resolved,
+                resolvedAt = if (resolved) System.currentTimeMillis() else null,
+                aiAnswer = null,
             )
         }
     }

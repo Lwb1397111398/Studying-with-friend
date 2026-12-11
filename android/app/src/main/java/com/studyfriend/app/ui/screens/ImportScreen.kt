@@ -22,6 +22,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.importer.TextLoader
 import com.studyfriend.app.ui.components.SectionCard
 
@@ -126,12 +128,30 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
+                Text(
+                    "学科提示词模板（决定 AI 搭子讲解风格）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        DbValues.SUBJECT_LAW to "法学教材",
+                        DbValues.SUBJECT_HUMANITIES to "通用社科",
+                        DbValues.SUBJECT_STEM to "理工技术",
+                    ).forEach { (code, label) ->
+                        FilterChip(
+                            selected = vm.bookSubject == code,
+                            onClick = { vm.bookSubject = code },
+                            label = { Text(label) },
+                        )
+                    }
+                }
             }
 
             SectionCard {
                 Text("选择内容", style = MaterialTheme.typography.labelLarge)
                 Text(
-                    "支持 TXT、PDF（扫描版走视觉转写）和 Kit 图包；也可以直接粘贴一段文字",
+                    "支持 TXT、Markdown(.md)、Word(.docx)、PDF（扫描版走视觉转写）和 Kit 图包；也可直接粘贴文字",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -141,7 +161,15 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
                 ) {
                     Button(onClick = {
                         pickFile.launch(
-                            arrayOf("text/*", "application/pdf", "application/zip", "application/x-zip-compressed"),
+                            arrayOf(
+                                "text/*",
+                                "text/markdown",
+                                "application/pdf",
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                "application/zip",
+                                "application/x-zip-compressed",
+                                "application/octet-stream",
+                            ),
                         )
                     }) {
                         Text("选择文件")

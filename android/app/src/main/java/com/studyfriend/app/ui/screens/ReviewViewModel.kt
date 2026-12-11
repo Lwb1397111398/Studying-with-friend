@@ -12,6 +12,7 @@ import com.studyfriend.app.data.BookRepository
 import com.studyfriend.app.data.db.BookEntity
 import com.studyfriend.app.data.db.ChapterEntity
 import com.studyfriend.app.data.db.DbValues
+import com.studyfriend.app.data.db.DoubtWithBookRow
 import com.studyfriend.app.data.db.DueItem
 import com.studyfriend.app.data.db.QuizAttemptEntity
 import com.studyfriend.app.data.db.ReviewItemEntity
@@ -22,6 +23,7 @@ import com.studyfriend.app.data.study.Fsrs
 import com.studyfriend.app.data.study.KeyTermsCodec
 import com.studyfriend.app.data.study.QuizCodec
 import com.studyfriend.app.data.study.QuizQuestion
+import com.studyfriend.app.data.study.ReviewVerdict
 import com.studyfriend.app.data.study.TermBookGroup
 import com.studyfriend.app.data.study.TermChapter
 import com.studyfriend.app.data.study.buildTermGroups
@@ -81,6 +83,10 @@ internal class ReviewViewModel(
         private set
     var expandedTermChapter by mutableStateOf<String?>(null)
         private set
+    var doubts by mutableStateOf<List<DoubtWithBookRow>?>(null)
+        private set
+    var showDoubtBatch by mutableStateOf(false)
+        private set
 
     init {
         refreshStats()
@@ -95,6 +101,12 @@ internal class ReviewViewModel(
                 refreshContinueBookIfEmpty()
             }
         }
+        viewModelScope.launch {
+            db.studyLoopDao().allDoubtsWithBookFlow().collect { rows ->
+                doubts = rows
+                refreshStats()
+            }
+        }
     }
 
     fun selectTab(newTab: Int) {
@@ -103,6 +115,7 @@ internal class ReviewViewModel(
             0 -> refreshContinueBookIfEmpty()
             1 -> loadWrongBook()
             2 -> loadTerms()
+            3 -> refreshStats()
         }
     }
 
@@ -124,8 +137,21 @@ internal class ReviewViewModel(
         session = null
         // 落库挂 appScope：自评完成瞬间切 Tab/退页也不丢推进（P0-①：卡状态+复习日志同事务）
         app.appScope.launch {
-            repo.markReviewResult(current.due.item.id, adv)
-            withContext(Dispatchers.Main) { refreshStats() }
+            if (current.due.item.itemType == DbValues.ITEM_WRONG) {
+                val verdict = when (adv.rating) {
+                    1 -> ReviewVerdict.FORGOT
+                    2 -> ReviewVerdict.FUZZY
+                    3 -> ReviewVerdict.REMEMBER
+                    else -> ReviewVerdict.EASY
+                }
+                repo.completeWrongReviewItemAndSyncAttempt(current.due.item, adv, verdict)
+            } else {
+                repo.markReviewResult(current.due.item.id, adv)
+            }
+            withContext(Dispatchers.Main) {
+                refreshStats()
+                if (tab == 1) loadWrongBook()
+            }
         }
     }
 
@@ -156,18 +182,38 @@ internal class ReviewViewModel(
 
     fun submitWrongAnswer(row: WrongRow, answer: String, verdict: String) {
         app.appScope.launch {
-            repo.addAttempt(
-                QuizAttemptEntity(
-                    chapterId = row.chapterId,
-                    qIndex = row.qIndex,
-                    answer = answer,
-                    verdict = verdict,
-                    feedback = row.explain.takeIf { it.isNotBlank() },
-                    createdAt = System.currentTimeMillis(),
-                    source = row.source,
-                ),
+            repo.recordQuizOutcomeAndSyncFsrs(
+                bookId = row.bookId,
+                chapterId = row.chapterId,
+                chapterTitle = row.chapterTitle,
+                qIndex = row.qIndex,
+                questionText = row.question,
+                answer = answer,
+                verdict = verdict,
+                feedback = row.explain.takeIf { it.isNotBlank() },
+                source = row.source,
+            )
+            withContext(Dispatchers.Main) { refreshStats() }
+        }
+    }
+
+    fun resolveDoubt(id: Long, resolved: Boolean) {
+        app.appScope.launch {
+            db.studyLoopDao().resolveDoubt(
+                id = id,
+                resolved = resolved,
+                resolvedAt = if (resolved) System.currentTimeMillis() else null,
+                aiAnswer = null,
             )
         }
+    }
+
+    fun openDoubtBatch() {
+        showDoubtBatch = true
+    }
+
+    fun dismissDoubtBatch() {
+        showDoubtBatch = false
     }
 
     fun finishWrongRetest() {
@@ -211,11 +257,22 @@ internal class ReviewViewModel(
             val byDay = withContext(Dispatchers.IO) { db.readingStatDao().minutesByDay() }
             val goal = withContext(Dispatchers.IO) { settings.readDailyGoalMinutes() }
             val undoAvailable = withContext(Dispatchers.IO) { db.reviewLogDao().latest() != null }
+            val recallCount = withContext(Dispatchers.IO) { db.recallRecordDao().countAll() }
+            val recallAvg = withContext(Dispatchers.IO) { db.recallRecordDao().avgScoreAll() }
+            val attemptStats = withContext(Dispatchers.IO) { db.studyLoopDao().attemptStatsOnce() }
+            val unresolvedDoubts = doubts?.count { !it.resolved } ?: withContext(Dispatchers.IO) {
+                db.studyLoopDao().allDoubtsWithBookOnce().count { !it.resolved }
+            }
             stats = ReadingSummary(
                 todayMinutes = byDay.firstOrNull { it.day == todayStr }?.minutes ?: 0,
                 streakDays = computeStreak(byDay.map { it.day }.toSet(), today),
                 totalMinutes = byDay.sumOf { it.minutes },
                 byDay = byDay,
+                recallCount = recallCount,
+                recallAvgScore = recallAvg?.toInt(),
+                quizTotal = attemptStats.total,
+                quizCorrect = attemptStats.correctCount,
+                unresolvedDoubts = unresolvedDoubts,
             )
             goalMinutes = goal
             canUndo = undoAvailable
@@ -224,7 +281,11 @@ internal class ReviewViewModel(
 
     private fun recomputeSortedDue() {
         val visible = dueList.distinctBy {
-            if (it.item.itemType == DbValues.ITEM_TERM) "term_${it.item.id}" else it.item.bookId to it.item.chapterId
+            when (it.item.itemType) {
+                DbValues.ITEM_TERM -> "term_${it.item.id}"
+                DbValues.ITEM_WRONG -> "wrong_${it.item.id}"
+                else -> "chap_${it.item.bookId}_${it.item.chapterId}"
+            }
         }
         sortedDue = when (sortMode) {
             "due" -> visible.sortedBy { it.item.dueAt }
@@ -290,6 +351,18 @@ internal class ReviewViewModel(
                     due,
                     listOf(QuizQuestion(q = due.item.title, a = plain ?: "（该术语的解释已随章重读更新）")),
                 )
+            }
+            if (due.item.itemType == DbValues.ITEM_WRONG) {
+                val qIdx = due.item.refKey.removePrefix("q:").toIntOrNull()
+                if (qIdx != null) {
+                    val q = if (qIdx >= DbValues.NOTE_Q_BASE) {
+                        val cq = repoNotesOnce(repo, due.item.chapterId).getOrNull(qIdx - DbValues.NOTE_Q_BASE)
+                        cq?.let { QuizQuestion(type = "RECALL", q = it.q, a = it.a, explain = "") }
+                    } else {
+                        QuizCodec.decode(repo.asset(due.item.chapterId)?.quizJson).getOrNull(qIdx)
+                    }
+                    if (q != null) return ReviewSession(due, listOf(q))
+                }
             }
             val asset = repo.asset(due.item.chapterId)
             return ReviewSession(due, QuizCodec.decode(asset?.quizJson))

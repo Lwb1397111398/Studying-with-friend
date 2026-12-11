@@ -10,12 +10,20 @@ import com.studyfriend.app.data.db.FigureEntity
 import com.studyfriend.app.data.db.ParaNoteEntity
 import com.studyfriend.app.data.db.ParagraphEntity
 import com.studyfriend.app.data.db.QuizAttemptEntity
+import com.studyfriend.app.data.db.RecallRecordEntity
 import com.studyfriend.app.data.db.ReviewItemEntity
 import com.studyfriend.app.data.db.ReviewLogEntity
 import com.studyfriend.app.data.db.StudyDatabase
 import com.studyfriend.app.data.importer.pdfpipeline.ExtractedFigure
 import com.studyfriend.app.data.importer.pdfpipeline.FigureCoordMath
+import com.studyfriend.app.data.study.DAY_MS
 import com.studyfriend.app.data.study.Fsrs
+import com.studyfriend.app.data.study.QuizJudgeResult
+import com.studyfriend.app.data.study.ReviewVerdict
+import com.studyfriend.app.data.study.SearchFtsIndexer
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 import java.io.File
 
 /** 纯 DB 操作封装（不含 AI/解析逻辑），UI 经此访问数据，不直捅 DAO。
@@ -42,26 +50,31 @@ class BookRepository(
         figures: List<ExtractedFigure> = emptyList(),
         chapterStartPages: List<Int>? = null,
         totalChapters: Int? = null,
-    ): Long = db.withTransaction {
-        val ready = book.copy(
-            status = DbValues.BOOK_READY,
-            totalChapters = totalChapters ?: chapters.size,
-        )
-        val bookId = db.bookDao().insert(ready)
-        val chapterIds = mutableListOf<Long>()
-        chapters.forEachIndexed { ci, (chapter, paras) ->
-            val chapterId = db.chapterDao().insertAll(
-                listOf(chapter.copy(bookId = bookId, idx = ci)),
-            )[0]
-            chapterIds += chapterId
-            db.paragraphDao().insertAll(
-                paras.mapIndexed { pi, p -> p.copy(chapterId = chapterId, idx = pi) },
+    ): Long {
+        val bookId = db.withTransaction {
+            val ready = book.copy(
+                status = DbValues.BOOK_READY,
+                totalChapters = totalChapters ?: chapters.size,
             )
+            val insertedId = db.bookDao().insert(ready)
+            val chapterIds = mutableListOf<Long>()
+            chapters.forEachIndexed { ci, (chapter, paras) ->
+                val chapterId = db.chapterDao().insertAll(
+                    listOf(chapter.copy(bookId = insertedId, idx = ci)),
+                )[0]
+                chapterIds += chapterId
+                db.paragraphDao().insertAll(
+                    paras.mapIndexed { pi, p -> p.copy(chapterId = chapterId, idx = pi) },
+                )
+            }
+            if (figures.isNotEmpty()) {
+                insertFigures(insertedId, chapterIds, chapters, figures, chapterStartPages)
+            }
+            insertedId
         }
-        if (figures.isNotEmpty()) {
-            insertFigures(bookId, chapterIds, chapters, figures, chapterStartPages)
-        }
-        bookId
+        runCatching { SearchFtsIndexer.rebuildBook(db, bookId) }
+            .onFailure { Log.w(TAG, "rebuild FTS after import failed: ${it.message}") }
+        return bookId
     }
 
     /**
@@ -332,4 +345,240 @@ class BookRepository(
 
     /** 术语卡盒（学习闭环轮）：全书有 keyTerms 的章（复习中心「术语」Tab） */
     suspend fun chaptersWithTerms() = db.chapterDao().chaptersWithTerms()
+
+    /**
+     * 合书复述判卷结果落库并与该章 FSRS 排期联动（第 3 期学习闭环）：
+     * - covered/(covered+missed) 折算百分制 score 与三档 grade；
+     * - 写入 recall_records；
+     * - 若该章已有活跃复习卡，按 GOOD->REMEMBER / PARTIAL->FUZZY / MISSED->FORGOT 推进一次 FSRS。
+     */
+    suspend fun saveRecallResultAndSyncFsrs(
+        bookId: Long,
+        chapterId: Long,
+        recallText: String,
+        result: QuizJudgeResult,
+        nowMs: Long = System.currentTimeMillis(),
+    ): RecallRecordEntity = db.withTransaction {
+        val total = result.covered.size + result.missing.size
+        val score = if (total == 0) 60 else ((result.covered.size * 100.0) / total).toInt().coerceIn(0, 100)
+        val grade = when {
+            score >= 80 -> DbValues.RECALL_GOOD
+            score >= 45 -> DbValues.RECALL_PARTIAL
+            else -> DbValues.RECALL_MISSED
+        }
+        val entity = RecallRecordEntity(
+            bookId = bookId,
+            chapterId = chapterId,
+            recallText = recallText.trim(),
+            score = score,
+            grade = grade,
+            coveredJson = jsonSerializer.encodeToString(ListSerializer(String.serializer()), result.covered),
+            missedJson = jsonSerializer.encodeToString(ListSerializer(String.serializer()), result.missing),
+            feedback = result.advice.trim(),
+            createdAt = nowMs,
+        )
+        val newId = db.recallRecordDao().insert(entity)
+
+        val chapterItem = db.reviewItemDao().activeChapterItem(chapterId)
+        if (chapterItem != null) {
+            val verdict = when (grade) {
+                DbValues.RECALL_GOOD -> ReviewVerdict.REMEMBER
+                DbValues.RECALL_PARTIAL -> ReviewVerdict.FUZZY
+                else -> ReviewVerdict.FORGOT
+            }
+            val adv = Fsrs.review(chapterItem, verdict, nowMs)
+            db.reviewItemDao().markResult(
+                id = chapterItem.id,
+                intervalIdx = adv.intervalDays,
+                dueAt = adv.dueAt,
+                done = false,
+                fsrsState = adv.state,
+                fsrsStability = adv.stability,
+                fsrsDifficulty = adv.difficulty,
+                fsrsLastReviewAt = adv.lastReviewAt,
+            )
+            db.reviewLogDao().insert(
+                ReviewLogEntity(
+                    itemId = chapterItem.id,
+                    rating = adv.rating,
+                    stateBefore = adv.stateBefore,
+                    stabilityBefore = adv.stabilityBefore,
+                    difficultyBefore = adv.difficultyBefore,
+                    dueBefore = adv.dueBefore,
+                    scheduledDays = adv.intervalDays.toDouble(),
+                    dueAt = adv.dueAt,
+                    reviewedAt = adv.lastReviewAt,
+                ),
+            )
+        }
+        entity.copy(id = newId)
+    }
+
+    /**
+     * 自测作答落库并双向同步 FSRS 错题卡（第 3 期学习闭环）：
+     * - WRONG / PARTIAL：在 review_items 中生成或更新 `ITEM_WRONG`（refKey="q:$qIndex"）；
+     * - CORRECT：若此前存在对应 `ITEM_WRONG`，推进 FSRS 并将该错题复习卡标记 done=true 销账。
+     */
+    suspend fun recordQuizOutcomeAndSyncFsrs(
+        bookId: Long,
+        chapterId: Long,
+        chapterTitle: String,
+        qIndex: Int,
+        questionText: String,
+        answer: String,
+        verdict: String,
+        feedback: String? = null,
+        source: String = "SUMMARY",
+        nowMs: Long = System.currentTimeMillis(),
+    ) = db.withTransaction {
+        db.quizAttemptDao().insert(
+            QuizAttemptEntity(
+                chapterId = chapterId,
+                qIndex = qIndex,
+                answer = answer,
+                verdict = verdict,
+                feedback = feedback?.takeIf { it.isNotBlank() },
+                createdAt = nowMs,
+                source = source,
+            ),
+        )
+        val refKey = "q:$qIndex"
+        val existing = db.studyLoopDao().reviewItemByChapterRef(chapterId, refKey)
+        if (verdict == "CORRECT") {
+            if (existing != null && !existing.done) {
+                val adv = Fsrs.review(existing, ReviewVerdict.REMEMBER, nowMs)
+                db.reviewItemDao().markResult(
+                    id = existing.id,
+                    intervalIdx = adv.intervalDays,
+                    dueAt = adv.dueAt,
+                    done = true,
+                    fsrsState = adv.state,
+                    fsrsStability = adv.stability,
+                    fsrsDifficulty = adv.difficulty,
+                    fsrsLastReviewAt = adv.lastReviewAt,
+                )
+                db.reviewLogDao().insert(
+                    ReviewLogEntity(
+                        itemId = existing.id,
+                        rating = adv.rating,
+                        stateBefore = adv.stateBefore,
+                        stabilityBefore = adv.stabilityBefore,
+                        difficultyBefore = adv.difficultyBefore,
+                        dueBefore = adv.dueBefore,
+                        scheduledDays = adv.intervalDays.toDouble(),
+                        dueAt = adv.dueAt,
+                        reviewedAt = adv.lastReviewAt,
+                    ),
+                )
+            }
+        } else {
+            if (existing == null) {
+                val stem = questionText.replace('\n', ' ').trim().take(24)
+                    .ifBlank { "$chapterTitle 第${qIndex + 1}题" }
+                val title = "[错题] $stem #$qIndex"
+                db.reviewItemDao().insertAll(
+                    listOf(
+                        ReviewItemEntity(
+                            bookId = bookId,
+                            chapterId = chapterId,
+                            title = title,
+                            intervalIdx = 0,
+                            dueAt = nowMs,
+                            done = false,
+                            itemType = DbValues.ITEM_WRONG,
+                            refKey = refKey,
+                        ),
+                    ),
+                )
+            } else {
+                val fsrsVerdict = if (verdict == "WRONG") ReviewVerdict.FORGOT else ReviewVerdict.FUZZY
+                val adv = Fsrs.review(existing, fsrsVerdict, nowMs)
+                val targetDue = if (verdict == "WRONG") nowMs else minOf(adv.dueAt, nowMs + DAY_MS)
+                db.reviewItemDao().markResult(
+                    id = existing.id,
+                    intervalIdx = adv.intervalDays,
+                    dueAt = targetDue,
+                    done = false,
+                    fsrsState = adv.state,
+                    fsrsStability = adv.stability,
+                    fsrsDifficulty = adv.difficulty,
+                    fsrsLastReviewAt = adv.lastReviewAt,
+                )
+                db.reviewLogDao().insert(
+                    ReviewLogEntity(
+                        itemId = existing.id,
+                        rating = adv.rating,
+                        stateBefore = adv.stateBefore,
+                        stabilityBefore = adv.stabilityBefore,
+                        difficultyBefore = adv.difficultyBefore,
+                        dueBefore = adv.dueBefore,
+                        scheduledDays = adv.intervalDays.toDouble(),
+                        dueAt = targetDue,
+                        reviewedAt = adv.lastReviewAt,
+                    ),
+                )
+            }
+        }
+    }
+
+    /**
+     * 复习中心里复习「错题卡」并反向回写错题本（第 3 期学习闭环）：
+     * REMEMBER/EASY -> 写一条 CORRECT 到 quiz_attempts 并把 ITEM_WRONG 标 done=true 移出待复习与错题本；
+     * FORGOT/FUZZY -> 写 WRONG/PARTIAL 并按 FSRS 续约排期。
+     */
+    suspend fun completeWrongReviewItemAndSyncAttempt(
+        item: ReviewItemEntity,
+        adv: Fsrs.FsrsAdvance,
+        verdict: ReviewVerdict,
+        answer: String = "复习中心重练",
+        nowMs: Long = System.currentTimeMillis(),
+    ) = db.withTransaction {
+        val cleared = verdict == ReviewVerdict.REMEMBER || verdict == ReviewVerdict.EASY
+        db.reviewItemDao().markResult(
+            id = item.id,
+            intervalIdx = adv.intervalDays,
+            dueAt = adv.dueAt,
+            done = cleared,
+            fsrsState = adv.state,
+            fsrsStability = adv.stability,
+            fsrsDifficulty = adv.difficulty,
+            fsrsLastReviewAt = adv.lastReviewAt,
+        )
+        db.reviewLogDao().insert(
+            ReviewLogEntity(
+                itemId = item.id,
+                rating = adv.rating,
+                stateBefore = adv.stateBefore,
+                stabilityBefore = adv.stabilityBefore,
+                difficultyBefore = adv.difficultyBefore,
+                dueBefore = adv.dueBefore,
+                scheduledDays = adv.intervalDays.toDouble(),
+                dueAt = adv.dueAt,
+                reviewedAt = adv.lastReviewAt,
+            ),
+        )
+        val qIdx = item.refKey.removePrefix("q:").toIntOrNull()
+        if (qIdx != null) {
+            val quizVerdict = when (verdict) {
+                ReviewVerdict.REMEMBER, ReviewVerdict.EASY -> "CORRECT"
+                ReviewVerdict.FUZZY -> "PARTIAL"
+                ReviewVerdict.FORGOT -> "WRONG"
+            }
+            db.quizAttemptDao().insert(
+                QuizAttemptEntity(
+                    chapterId = item.chapterId,
+                    qIndex = qIdx,
+                    answer = answer,
+                    verdict = quizVerdict,
+                    feedback = "FSRS 复习闭环回写",
+                    createdAt = nowMs,
+                    source = if (qIdx >= DbValues.NOTE_Q_BASE) "NOTE" else "SUMMARY",
+                ),
+            )
+        }
+    }
+
+    private companion object {
+        val jsonSerializer = Json { ignoreUnknownKeys = true }
+    }
 }

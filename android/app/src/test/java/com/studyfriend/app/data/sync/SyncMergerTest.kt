@@ -214,4 +214,51 @@ class SyncMergerTest {
         assertEquals("新标题", merged.paraNotes.single().title)
         assertEquals("新总结", merged.chapterAssets.single().summaryMd)
     }
+
+    @Test
+    fun mergeBookState_mergesDoubtResolutionQaGuessRecallRecordsAndSubject() {
+        val local = RemoteBookState(
+            syncKey = "k1",
+            bookTitle = "物理学",
+            memos = listOf(
+                SyncMemo(0, 1, "原文", "疑惑点", createdAt = base + 100L, kind = "doubt", resolved = false, aiAnswer = null),
+            ),
+            qaHistory = listOf(
+                SyncQa(0, "第一章", "为何成立", "解答", createdAt = base + 200L, quote = "原文", myGuess = ""),
+            ),
+            recallRecords = listOf(
+                SyncRecallRecord(0, "复述A", 80, DbValues.RECALL_GOOD, createdAt = base + 300L),
+            ),
+        )
+        val remote = RemoteBookState(
+            syncKey = "k1",
+            bookTitle = "物理学",
+            memos = listOf(
+                SyncMemo(0, 1, "原文", "疑惑点", createdAt = base + 100L, kind = "doubt", resolved = true, resolvedAt = base + 500L, aiAnswer = "AI 详解"),
+            ),
+            qaHistory = listOf(
+                SyncQa(0, "第一章", "为何成立", "解答", createdAt = base + 200L, quote = "", myGuess = "我的猜想"),
+            ),
+            recallRecords = listOf(
+                SyncRecallRecord(0, "复述A", 80, DbValues.RECALL_GOOD, createdAt = base + 300L),
+                SyncRecallRecord(0, "复述B", 65, DbValues.RECALL_PARTIAL, createdAt = base + 400L),
+            ),
+        )
+        val merged = SyncMerger.mergeBookState(local, remote, now)
+        val memo = merged.memos.single()
+        assertTrue(memo.resolved)
+        assertEquals(base + 500L, memo.resolvedAt)
+        assertEquals("AI 详解", memo.aiAnswer)
+        val qa = merged.qaHistory.single()
+        assertEquals("原文", qa.quote)
+        assertEquals("我的猜想", qa.myGuess)
+        assertEquals(2, merged.recallRecords.size)
+        assertEquals("复述B", merged.recallRecords.first().recallText)
+
+        val mergedContent = SyncMerger.mergeBookContent(
+            RemoteBookContent("k1", "书", "作者", "MD", totalChapters = 1, createdAt = 1L, contentUpdatedAt = 100L, subject = DbValues.SUBJECT_LAW),
+            RemoteBookContent("k1", "书", "作者", "MD", totalChapters = 1, createdAt = 1L, contentUpdatedAt = 200L, subject = DbValues.SUBJECT_STEM),
+        )
+        assertEquals(DbValues.SUBJECT_STEM, mergedContent.subject)
+    }
 }

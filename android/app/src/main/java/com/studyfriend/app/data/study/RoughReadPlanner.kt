@@ -136,7 +136,8 @@ class RoughReadPlanner(
         val noteLlm = settings.resolveLlm(LlmRole.NOTE) ?: mainLlm
         // 并发闸：全书分析由外层传入共享池；单章路径按设置现建（默认 3，1 = 全串联）
         val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
-        val systemPrompt = PromptLoader.load(context, PROMPT_ROUGH)
+        val bookSubject = db.studyLoopDao().bookSubject(chapter.bookId) ?: DbValues.SUBJECT_LAW
+        val systemPrompt = PromptLoader.load(context, PROMPT_ROUGH, bookSubject)
         val blocks = RoughReadChunks.split(paragraphs)
         val chapterChars = paragraphs.sumOf { it.text.length }.coerceAtLeast(1)
 
@@ -250,7 +251,7 @@ class RoughReadPlanner(
                 saveOverview(chapter, blockGists[0]!!, blockTerms[0])
             } else {
                 // 多块归并；或单块 mergeOnly（blockGists 空，走库标注重建要点后归并）
-                val merge = mergeOverview(chapter, blocks, blockGists, blockTerms, mainLlm, keepOldIfFail = !force, aiGate = aiGate)
+                val merge = mergeOverview(chapter, blocks, blockGists, blockTerms, mainLlm, keepOldIfFail = !force, aiGate = aiGate, bookSubject = bookSubject)
                 degraded = merge.degraded
                 keptOld = merge.keptOld
             }
@@ -345,6 +346,11 @@ class RoughReadPlanner(
             source = "粗读",
             temperature = 0.2,
             reasoningEffort = noteLlm.reasoningEffort.takeIf { it.isNotBlank() },
+            profileId = noteLlm.profileId,
+            profileName = noteLlm.profileName,
+            rpmLimit = noteLlm.rpmLimit,
+            inputPricePerMillion = noteLlm.inputPricePerMillion,
+            outputPricePerMillion = noteLlm.outputPricePerMillion,
             // 推理型模型的思考 token 计入 max_tokens：预算不足会被思考吃光、正文截断
             maxTokens = (block.paragraphs.size * AiBudgets.ROUGH_READ_PER_PARA_TOKENS + AiBudgets.ROUGH_READ_BASE_TOKENS)
                 .coerceIn(AiBudgets.OUTPUT_TOKENS_ROUGH_MIN, AiBudgets.OUTPUT_TOKENS_ROUGH_MAX),
@@ -394,6 +400,7 @@ class RoughReadPlanner(
         mainLlm: ResolvedLlm,
         keepOldIfFail: Boolean,
         aiGate: AiConcurrency,
+        bookSubject: String = DbValues.SUBJECT_LAW,
     ): MergeResult {
         val contributions = blocks.mapIndexed { bi, block ->
             val gist = blockGists[bi]
@@ -421,10 +428,15 @@ class RoughReadPlanner(
                             source = "粗读归并",
                             temperature = 0.2,
                             reasoningEffort = mainLlm.reasoningEffort.takeIf { it.isNotBlank() },
+                            profileId = mainLlm.profileId,
+                            profileName = mainLlm.profileName,
+                            rpmLimit = mainLlm.rpmLimit,
+                            inputPricePerMillion = mainLlm.inputPricePerMillion,
+                            outputPricePerMillion = mainLlm.outputPricePerMillion,
                             // 原值 800 会被推理模型的思考 token 吃光导致正文截断
                             maxTokens = AiBudgets.OUTPUT_TOKENS_ROUGH_MIN,
                             messages = listOf(
-                                AiMessage("user", PromptLoader.load(context, PROMPT_MERGE) + contributions.joinToString("\n")),
+                                AiMessage("user", PromptLoader.load(context, PROMPT_MERGE, bookSubject) + contributions.joinToString("\n")),
                             ),
                         ),
                         MergedOverview.serializer(),

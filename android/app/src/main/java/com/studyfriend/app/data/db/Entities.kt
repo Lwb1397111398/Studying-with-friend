@@ -28,6 +28,8 @@ data class BookEntity(
     /** 最近在读位置（v7）：进阅读页即更新——「继续读」入口与书架最近在读排序的数据源 */
     val lastReadChapterId: Long? = null,
     val lastReadAt: Long? = null,
+    /** 学科提示词模板（v15）：LAW=法学教材 / HUMANITIES=通用社科 / STEM=理工技术 */
+    val subject: String = DbValues.SUBJECT_LAW,
 )
 
 /** 一章/单元；gist、keyTermsJson 是粗读规划的章节级产物 */
@@ -289,6 +291,8 @@ data class ReviewItemEntity(
     val fsrsStability: Double? = null,
     val fsrsDifficulty: Double? = null,
     val fsrsLastReviewAt: Long? = null,
+    /** 外部关联键（v15）：如 WRONG 卡存 "wrong:{bookId}:{chapterId}:{qIdx}" 用于与错题本双向同步 */
+    val refKey: String = "",
 )
 
 /**
@@ -377,6 +381,10 @@ data class QaHistoryEntity(
     val question: String,
     val answer: String,
     val createdAt: Long,
+    /** 发起提问时选中的原文片段（v15） */
+    val quote: String = "",
+    /** 发起提问时填写的「我的理解」（v15） */
+    val myGuess: String = "",
 )
 
 /**
@@ -414,12 +422,101 @@ data class ParaMemoEntity(
     val createdAt: Long,
     /** 'note'=普通批注；'doubt'=存疑（待弄懂清单，实景体验轮第七波）。存量行回填 'note' */
     val kind: String = KIND_NOTE,
+    /** 存疑销账状态（v15）：true=已弄懂 */
+    val resolved: Boolean = false,
+    /** 存疑销账时间戳（v15） */
+    val resolvedAt: Long? = null,
+    /** 存疑集中问 AI 得到的解答缓存（v15） */
+    val aiAnswer: String? = null,
 ) {
     companion object {
         const val KIND_NOTE = "note"
         const val KIND_DOUBT = "doubt"
     }
 }
+
+/**
+ * 合书复述记录（v15）：用户在章末资产页不看原文复述本章核心内容及 AI 判卷结果。
+ */
+@Entity(
+    tableName = "recall_records",
+    foreignKeys = [
+        androidx.room.ForeignKey(
+            entity = BookEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["bookId"],
+            onDelete = androidx.room.ForeignKey.CASCADE,
+        ),
+        androidx.room.ForeignKey(
+            entity = ChapterEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["chapterId"],
+            onDelete = androidx.room.ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [androidx.room.Index("bookId"), androidx.room.Index("chapterId")],
+)
+data class RecallRecordEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val bookId: Long,
+    val chapterId: Long,
+    val recallText: String,
+    val score: Int,
+    val grade: String, // GOOD / PARTIAL / MISSED
+    val coveredJson: String = "[]",
+    val missedJson: String = "[]",
+    val feedback: String = "",
+    val createdAt: Long,
+)
+
+/**
+ * AI 调用 Token 与人民币成本账本（v15）。
+ */
+@Entity(
+    tableName = "ai_usage_logs",
+    indices = [androidx.room.Index("createdAt"), androidx.room.Index("profileId")],
+)
+data class AiUsageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val profileId: String,
+    val profileName: String,
+    val model: String,
+    val source: String,
+    val promptTokens: Int,
+    val completionTokens: Int,
+    val totalTokens: Int,
+    val costCny: Double,
+    val createdAt: Long,
+)
+
+/**
+ * 全要素跨书检索 FTS4 虚表（v15）：仅 tokens 列建索引（经 FtsTokenizer 拆词），
+ * 其余定位与预览字段标记为 notIndexed。
+ */
+@androidx.room.Fts4(
+    notIndexed = [
+        "bookId",
+        "chapterId",
+        "paraIdx",
+        "elemType",
+        "targetId",
+        "bookTitle",
+        "title",
+        "snippet",
+    ],
+)
+@Entity(tableName = "search_fts")
+data class SearchFtsEntity(
+    val bookId: Long,
+    val chapterId: Long,
+    val paraIdx: Int,
+    val elemType: String, // PARA / NOTE / MEMO / DOUBT / SUMMARY / TERM / QA / QUESTION
+    val targetId: Long,
+    val bookTitle: String,
+    val title: String,
+    val snippet: String,
+    val tokens: String,
+)
 
 /**
  * 阅读时长统计（体验增量轮）：一本书一天一行，minutes 累计（upsert 递增）。

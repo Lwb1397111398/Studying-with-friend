@@ -107,13 +107,16 @@ import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.db.ChapterEntity
 import com.studyfriend.app.data.db.DbValues
+import com.studyfriend.app.data.db.ParaMemoEntity
 import com.studyfriend.app.data.db.ParagraphEntity
+import com.studyfriend.app.data.study.DoubtBatchAssistant
 import com.studyfriend.app.data.study.NotePlanner
 import com.studyfriend.app.data.study.NoteRunState
 import com.studyfriend.app.data.study.ParaIdsCodec
 import com.studyfriend.app.data.study.QuickQa
 import com.studyfriend.app.data.study.enumerateUnits
 import com.studyfriend.app.data.tts.TtsState
+import com.studyfriend.app.ui.components.DoubtBatchDialog
 import com.studyfriend.app.ui.theme.AdaptiveDimens
 import com.studyfriend.app.ui.theme.LocalDarkTheme
 import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
@@ -987,6 +990,8 @@ fun ReadScreen(
                                                     onOpenSearch = bookIdForMark?.let { bid -> { onOpenSearch(bid) } },
                                                     onOpenBookDetail = bookIdForMark?.let { bid -> { onOpenBookDetail(bid) } },
                                                     isSidePanel = true,
+                                                    onResolveDoubt = { id, res -> vm.resolveDoubt(id, res) },
+                                                    onOpenBatchDoubts = { vm.openDoubtBatch() },
                                                 )
                                                 is ReadCompanionPane.QuickQa -> QuickQaContent(
                                                     ctx = pane.target.ctx,
@@ -1023,16 +1028,22 @@ fun ReadScreen(
                                     anchor = sel.anchor,
                                     boxOrigin = rootOrigin,
                                     onMeaning = {
+                                        val noteFriendly = notes.firstOrNull { selPara.id in ParaIdsCodec.decode(it.paraIds) }?.friendly
                                         val target = buildQaTarget(
                                             chapter = chapter,
                                             paragraphs = paragraphs,
                                             para = selPara,
                                             selectionText = selPara.text.substring(sel.range.first, sel.range.last + 1),
                                             question = QuickQa.ASK_MEANING,
+                                            bookTitle = vm.bookTitle,
+                                            author = vm.bookAuthor,
+                                            subject = vm.bookSubject,
+                                            existingNote = noteFriendly,
                                         )
                                         vm.openQuickQa(target)
                                     },
                                     onGuess = {
+                                        val noteFriendly = notes.firstOrNull { selPara.id in ParaIdsCodec.decode(it.paraIds) }?.friendly
                                         val target = buildQaTarget(
                                             chapter = chapter,
                                             paragraphs = paragraphs,
@@ -1040,6 +1051,10 @@ fun ReadScreen(
                                             selectionText = selPara.text.substring(sel.range.first, sel.range.last + 1),
                                             question = QuickQa.ASK_GUESS_CHECK,
                                             guessMode = true,
+                                            bookTitle = vm.bookTitle,
+                                            author = vm.bookAuthor,
+                                            subject = vm.bookSubject,
+                                            existingNote = noteFriendly,
                                         )
                                         vm.openQuickQa(target)
                                     },
@@ -1091,6 +1106,11 @@ fun ReadScreen(
                                     },
                                     onOpenBookDetail = bookIdForMark?.let { bid ->
                                         { vm.closeCompanion(); onOpenBookDetail(bid) }
+                                    },
+                                    onResolveDoubt = { id, res -> vm.resolveDoubt(id, res) },
+                                    onOpenBatchDoubts = {
+                                        vm.closeCompanion()
+                                        vm.openDoubtBatch()
                                     },
                                 )
                                 is ReadCompanionPane.QuickQa -> QuickQaSheet(
@@ -1170,6 +1190,24 @@ fun ReadScreen(
                     )
                 }
             }
+
+            if (vm.showDoubtBatch) {
+                val batchItems = bookMemos
+                    .filter { it.memo.kind == ParaMemoEntity.KIND_DOUBT && !it.memo.resolved }
+                    .map { m ->
+                        DoubtBatchAssistant.DoubtItem(
+                            id = m.memo.id,
+                            bookTitle = vm.bookTitle,
+                            chapterTitle = m.chapterTitle,
+                            quote = m.memo.quote,
+                            question = m.memo.text,
+                        )
+                    }
+                DoubtBatchDialog(
+                    items = batchItems,
+                    onDismiss = { vm.dismissDoubtBatch() },
+                )
+            }
         } // CompositionLocalProvider
     } // MaterialTheme
 }
@@ -1222,6 +1260,10 @@ internal fun buildQaTarget(
     selectionText: String,
     question: String,
     guessMode: Boolean = false,
+    bookTitle: String = "",
+    author: String = "",
+    subject: String = com.studyfriend.app.data.db.DbValues.SUBJECT_LAW,
+    existingNote: String? = null,
 ): QaTarget = QaTarget(
     ctx = QuickQa.Ctx(
         chapterTitle = chapter?.title.orEmpty(),
@@ -1232,6 +1274,10 @@ internal fun buildQaTarget(
         next = paragraphs.firstOrNull { it.idx == para.idx + 1 }?.text,
         bookId = chapter?.bookId ?: -1L,
         chapterId = chapter?.id ?: -1L,
+        bookTitle = bookTitle,
+        author = author,
+        existingNote = existingNote,
+        subject = subject,
     ),
     defaultQuestion = question,
     guessMode = guessMode,

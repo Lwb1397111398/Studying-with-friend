@@ -138,6 +138,25 @@ class StudyApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.studyfriend.app.data.ai.AiLogBus.usagePersister = { profileId, profileName, model, source, usage, createdAt ->
+            appScope.launch(Dispatchers.IO) {
+                runCatching {
+                    database.aiUsageDao().insert(
+                        com.studyfriend.app.data.db.AiUsageEntity(
+                            profileId = profileId,
+                            profileName = profileName,
+                            model = model,
+                            source = source,
+                            promptTokens = usage.promptTokens,
+                            completionTokens = usage.completionTokens,
+                            totalTokens = usage.totalTokens,
+                            costCny = usage.costCny,
+                            createdAt = createdAt,
+                        ),
+                    )
+                }
+            }
+        }
         val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
         if (isRobolectric) {
             // Robolectric 测试沙盒每用例重建 Application，仅初始化日志目录，避免反复堆叠全局异常处理器链

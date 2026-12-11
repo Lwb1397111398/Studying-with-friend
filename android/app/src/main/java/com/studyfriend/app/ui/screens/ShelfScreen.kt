@@ -29,10 +29,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -103,6 +106,7 @@ fun ShelfScreen(
     onContinueRead: (chapterId: Long) -> Unit = {},
     // 长按菜单「查看章节目录」：章目录页仍有全书搜索/总览入口
     onOpenChapters: (bookId: Long) -> Unit = {},
+    onOpenGlobalSearch: () -> Unit = {},
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
     val repo = remember { BookRepository(app.database, app.filesDir) }
@@ -144,8 +148,8 @@ fun ShelfScreen(
             ) { CircularProgressIndicator() }
             list.isEmpty() -> EmptyState(
                 title = "书架还是空的",
-                // 实景体验轮：格式列全——手里是 Kit 图包/扫描 PDF 的新用户别被「导入 TXT」劝退
-                subtitle = "点右下角 + 导入 TXT、PDF 或 Kit 图包，开始和搭子一起读书",
+                // 实景体验轮：格式列全——支持 TXT、Markdown、DOCX、PDF、Kit 图包
+                subtitle = "点右下角 + 导入 TXT / MD / DOCX / PDF 或 Kit 图包，开始和搭子一起读书",
                 icon = Icons.Filled.Add,
             )
             else -> BookShelf(
@@ -155,6 +159,7 @@ fun ShelfScreen(
                 onContinueRead = onContinueRead,
                 onOpenBook = onOpenBook,
                 onMenu = { menuFor = it },
+                onOpenGlobalSearch = onOpenGlobalSearch,
             )
         }
 
@@ -186,6 +191,32 @@ fun ShelfScreen(
                             menuFor = null
                             onOpenChapters(book.id)
                         }) { Text("查看章节目录") }
+                    }
+                    Text(
+                        "学科提示词模板",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            DbValues.SUBJECT_LAW to "法学",
+                            DbValues.SUBJECT_HUMANITIES to "社科",
+                            DbValues.SUBJECT_STEM to "理工",
+                        ).forEach { (code, label) ->
+                            FilterChip(
+                                selected = book.subject == code,
+                                onClick = {
+                                    scope.launch {
+                                        app.database.studyLoopDao().updateBookSubject(
+                                            book.id, code, System.currentTimeMillis(),
+                                        )
+                                    }
+                                    menuFor = null
+                                },
+                                label = { Text(label) },
+                            )
+                        }
                     }
                     TextButton(onClick = {
                         pendingRename = book
@@ -317,6 +348,7 @@ private fun BookShelf(
     onContinueRead: (Long) -> Unit,
     onOpenBook: (BookEntity) -> Unit,
     onMenu: (BookEntity) -> Unit,
+    onOpenGlobalSearch: () -> Unit = {},
 ) {
     val widthClass = LocalWindowWidthSizeClass.current
     val (minCoverWidth, hPad, colGap) = when (widthClass) {
@@ -345,7 +377,10 @@ private fun BookShelf(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ShelfHeaderBlock(bookCount = books.size)
+                        ShelfHeaderBlock(
+                            bookCount = books.size,
+                            onOpenGlobalSearch = onOpenGlobalSearch,
+                        )
                         Spacer(Modifier.width(20.dp))
                         ContinueReadingCard(
                             book = continueBook!!,
@@ -360,6 +395,7 @@ private fun BookShelf(
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     ShelfHeaderBlock(
                         bookCount = books.size,
+                        onOpenGlobalSearch = onOpenGlobalSearch,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 8.dp),
@@ -395,17 +431,29 @@ private fun BookShelf(
 private fun ShelfHeaderBlock(
     bookCount: Int,
     modifier: Modifier = Modifier,
+    onOpenGlobalSearch: () -> Unit = {},
 ) {
     Column(modifier) {
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text("书架", style = MaterialTheme.typography.headlineMedium)
-            Spacer(Modifier.width(10.dp))
-            Text(
-                "共 $bookCount 本",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 3.dp),
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text("书架", style = MaterialTheme.typography.headlineMedium)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "共 $bookCount 本",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 3.dp),
+                )
+            }
+            TextButton(onClick = onOpenGlobalSearch) {
+                Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("全库检索")
+            }
         }
         Spacer(Modifier.height(6.dp))
         Box(

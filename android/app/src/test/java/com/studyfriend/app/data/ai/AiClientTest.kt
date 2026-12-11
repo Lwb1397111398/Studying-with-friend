@@ -573,4 +573,152 @@ class AiClientTest {
             server.stop()
         }
     }
+
+    // ---------- 第 3 期：reasoning_content 解析、400 剥离重发、chatJson 消息对齐、Token 成本账本 ----------
+
+    @Test
+    fun chat_parsesReasoningContentAndReasoningField_separatesFromBody() {
+        val server = MiniHttpServer { _, _, _, resp ->
+            val events = listOf(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"推理一段，\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"推理二段。\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"最终结论。\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ).joinToString("")
+            resp.jsonStream(events)
+        }
+        try {
+            AiLogBus.clear()
+            val thinks = mutableListOf<String>()
+            val deltas = mutableListOf<String>()
+            val full = runBlocking {
+                AiClient.chat(request(server.baseUrl).copy(onThink = { thinks += it })) { deltas += it }
+            }
+            assertEquals("最终结论。", full)
+            assertEquals(listOf("最终结论。"), deltas)
+            assertEquals("推理一段，推理二段。", thinks.joinToString(""))
+            val log = AiLogBus.snapshots.value[0]
+            assertEquals("推理一段，推理二段。", log.thinking)
+            assertEquals("最终结论。", log.text)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun chat_noneEffortSent_andStripsReasoningOrStreamOptionsOnHttp400() {
+        val calls = AtomicInteger(0)
+        val bodies = ConcurrentLinkedQueue<String>()
+        val server = MiniHttpServer { _, _, body, resp ->
+            bodies.add(body)
+            when (calls.incrementAndGet()) {
+                1 -> resp.status(400, "Unsupported parameter: reasoning_effort")
+                2 -> resp.status(400, "Unsupported parameter: stream_options")
+                else -> resp.sse(listOf("降级成功"))
+            }
+        }
+        try {
+            AiLogBus.clear()
+            val reply = runBlocking {
+                AiClient.chat(request(server.baseUrl).copy(reasoningEffort = "none")) {}
+            }
+            assertEquals("降级成功", reply)
+            assertEquals(3, calls.get())
+            val b1 = bodies.poll()!!
+            val b2 = bodies.poll()!!
+            val b3 = bodies.poll()!!
+            assertTrue(b1.contains("\"reasoning_effort\":\"none\""))
+            assertTrue(b1.contains("\"stream_options\""))
+            assertTrue(!b2.contains("reasoning_effort"))
+            assertTrue(b2.contains("stream_options"))
+            assertTrue(!b3.contains("reasoning_effort"))
+            assertTrue(!b3.contains("stream_options"))
+            assertEquals(AiLogState.DONE, AiLogBus.snapshots.value[0].state)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun chatJson_nonJsonFirstSeed_fallbackEndsWithUserMessage() {
+        val calls = AtomicInteger(0)
+        val bodies = ConcurrentLinkedQueue<String>()
+        val server = MiniHttpServer { _, _, body, resp ->
+            bodies.add(body)
+            val n = calls.incrementAndGet()
+            if (n == 1) resp.sse(listOf("这不是合法的JSON文本")) else resp.sse(listOf("{\"a\":7}"))
+        }
+        try {
+            @Serializable
+            data class Dummy(val a: Int)
+            val res = runBlocking {
+                AiClient.chatJson(request(server.baseUrl).copy(jsonMode = true), serializer<Dummy>()) {}
+            }
+            assertEquals(Dummy(7), res)
+            assertEquals(2, calls.get())
+            bodies.poll()
+            val retryBody = bodies.poll()!!
+            val obj = kotlinx.serialization.json.Json.parseToJsonElement(retryBody) as kotlinx.serialization.json.JsonObject
+            val msgs = obj["messages"] as kotlinx.serialization.json.JsonArray
+            val lastRole = (msgs.last() as kotlinx.serialization.json.JsonObject)["role"]!!.let {
+                (it as kotlinx.serialization.json.JsonPrimitive).content
+            }
+            val prevRole = (msgs[msgs.size - 2] as kotlinx.serialization.json.JsonObject)["role"]!!.let {
+                (it as kotlinx.serialization.json.JsonPrimitive).content
+            }
+            assertEquals("assistant", prevRole)
+            assertEquals("user", lastRole)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun chat_parsesUsageAndComputesCnyCost_invokesUsagePersister() {
+        val server = MiniHttpServer { _, _, _, resp ->
+            val events = listOf(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500}}\n\n",
+                "data: [DONE]\n\n",
+            ).joinToString("")
+            resp.jsonStream(events)
+        }
+        val persisted = mutableListOf<Triple<String, TokenUsage, Long>>()
+        AiLogBus.usagePersister = { profileId, _, _, _, usage, ts ->
+            persisted += Triple(profileId, usage, ts)
+        }
+        try {
+            AiLogBus.clear()
+            val full = runBlocking {
+                AiClient.chat(
+                    request(server.baseUrl).copy(
+                        profileId = "prof-1",
+                        profileName = "主力",
+                        inputPricePerMillion = 2.0,
+                        outputPricePerMillion = 8.0,
+                    ),
+                ) {}
+            }
+            assertEquals("你好", full)
+            val log = AiLogBus.snapshots.value[0]
+            assertEquals(1000, log.promptTokens)
+            assertEquals(500, log.completionTokens)
+            assertEquals(1500, log.totalTokens)
+            // (1000*2 + 500*8) / 1_000_000 = 0.006
+            assertEquals(0.006, log.costCny, 1e-9)
+            assertEquals(1, persisted.size)
+            assertEquals("prof-1", persisted[0].first)
+            assertEquals(0.006, persisted[0].second.costCny, 1e-9)
+        } finally {
+            AiLogBus.usagePersister = null
+            server.stop()
+        }
+    }
+
+    private fun MiniResponse.jsonStream(rawEvents: String) {
+        val raw = this.javaClass.getDeclaredField("raw").apply { isAccessible = true }.get(this) as java.io.OutputStream
+        raw.write("HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n".toByteArray())
+        raw.write(rawEvents.toByteArray(Charsets.UTF_8))
+        raw.flush()
+    }
 }

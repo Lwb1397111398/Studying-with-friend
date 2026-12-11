@@ -9,7 +9,9 @@ import com.studyfriend.app.data.db.ParagraphEntity
 import com.studyfriend.app.data.db.ParaMemoEntity
 import com.studyfriend.app.data.db.ParaNoteEntity
 import com.studyfriend.app.data.db.QuizAttemptEntity
+import com.studyfriend.app.data.db.AiUsageEntity
 import com.studyfriend.app.data.db.QaHistoryEntity
+import com.studyfriend.app.data.db.RecallRecordEntity
 import com.studyfriend.app.data.db.ReadingStatEntity
 import com.studyfriend.app.data.db.ReviewItemEntity
 import com.studyfriend.app.data.db.SettingEntity
@@ -58,6 +60,8 @@ class BackupManager(
                 qaHistory = dao.allQaHistory().map { it.toBackup() },
                 paraMemos = dao.allParaMemos().map { it.toBackup() },
                 readingStats = dao.allReadingStats().map { it.toBackup() },
+                recallRecords = db.recallRecordDao().allOnce().map { it.toBackup() },
+                aiUsageLogs = db.aiUsageDao().allOnce().map { it.toBackup() },
                 settings = dao.allSettings()
                     .filterNot { it.key.endsWith(SETTING_ENC_SUFFIX) }
                     .map { it.toBackup() },
@@ -90,6 +94,9 @@ class BackupManager(
             dao.clearReadingStats()
             dao.clearFigures()
             dao.clearVisionQueue()
+            db.recallRecordDao().deleteAll()
+            db.aiUsageDao().clearAll()
+            db.searchFtsDao().deleteAll()
             dao.clearChapters()
             dao.clearBooks()
             dao.allSettings()
@@ -108,6 +115,8 @@ class BackupManager(
             dao.insertQaHistory(payload.qaHistory.map { it.toEntity() })
             dao.insertParaMemos(payload.paraMemos.map { it.toEntity() })
             dao.insertReadingStats(payload.readingStats.map { it.toEntity() })
+            db.recallRecordDao().insertAll(payload.recallRecords.map { it.toEntity() })
+            db.aiUsageDao().insertAll(payload.aiUsageLogs.map { it.toEntity() })
             dao.insertSettings(payload.settings.map { it.toEntity() })
         }
         // 事务提交成功后清理孤儿图文件（figures 行已清空，磁盘文件成孤儿）；失败不致命
@@ -181,6 +190,13 @@ class BackupManager(
         p.readingStats.forEach { x ->
             if (x.bookId !in bookIds) throw BackupException("备份损坏：有阅读统计引用了不存在的书")
         }
+        checkUnique(p.recallRecords.map { it.id }, "复述记录")
+        p.recallRecords.forEach { x ->
+            if (x.bookId !in bookIds || x.chapterId !in chapterIds) {
+                throw BackupException("备份损坏：有复述记录引用了不存在的书或章")
+            }
+        }
+        checkUnique(p.aiUsageLogs.map { it.id }, "用量账本")
     }
 
     private fun <T> checkUnique(ids: List<T>, what: String) {
@@ -219,6 +235,8 @@ data class BackupSummary(
     val qaHistory: Int,
     val paraMemos: Int,
     val readingStats: Int,
+    val recallRecords: Int = 0,
+    val aiUsageLogs: Int = 0,
 )
 
 // ---- DTO（@Serializable，字段与 Entity 一一对应；格式独立于 Room schema 演化） ----
@@ -239,6 +257,8 @@ private data class BackupPayload(
     val qaHistory: List<BackupQaHistory> = emptyList(),
     val paraMemos: List<BackupParaMemo> = emptyList(),
     val readingStats: List<BackupReadingStat> = emptyList(),
+    val recallRecords: List<BackupRecallRecord> = emptyList(),
+    val aiUsageLogs: List<BackupAiUsageLog> = emptyList(),
     val settings: List<BackupSetting> = emptyList(),
 )
 
@@ -255,6 +275,8 @@ private fun BackupPayload.summary() = BackupSummary(
     qaHistory = qaHistory.size,
     paraMemos = paraMemos.size,
     readingStats = readingStats.size,
+    recallRecords = recallRecords.size,
+    aiUsageLogs = aiUsageLogs.size,
 )
 
 @Serializable
@@ -271,16 +293,17 @@ private data class BackupBook(
     val updatedAt: Long,
     val lastReadChapterId: Long? = null,
     val lastReadAt: Long? = null,
+    val subject: String = "LAW",
 )
 
 private fun BookEntity.toBackup() = BackupBook(
     id, title, author, sourceType, filePath, status, totalChapters, overviewJson,
-    createdAt, updatedAt, lastReadChapterId, lastReadAt,
+    createdAt, updatedAt, lastReadChapterId, lastReadAt, subject,
 )
 
 private fun BackupBook.toEntity() = BookEntity(
     id, title, author, sourceType, filePath, status, totalChapters, overviewJson,
-    createdAt, updatedAt, lastReadChapterId, lastReadAt,
+    createdAt, updatedAt, lastReadChapterId, lastReadAt, subject,
 )
 
 @Serializable
@@ -400,6 +423,7 @@ private data class BackupReviewItem(
     val fsrsStability: Double? = null,
     val fsrsDifficulty: Double? = null,
     val fsrsLastReviewAt: Long? = null,
+    val refKey: String = "",
 )
 
 private fun ReviewItemEntity.toBackup() = BackupReviewItem(
@@ -407,6 +431,7 @@ private fun ReviewItemEntity.toBackup() = BackupReviewItem(
     itemType = itemType,
     fsrsState = fsrsState, fsrsStability = fsrsStability,
     fsrsDifficulty = fsrsDifficulty, fsrsLastReviewAt = fsrsLastReviewAt,
+    refKey = refKey,
 )
 
 private fun BackupReviewItem.toEntity() = ReviewItemEntity(
@@ -414,6 +439,7 @@ private fun BackupReviewItem.toEntity() = ReviewItemEntity(
     itemType = itemType,
     fsrsState = fsrsState, fsrsStability = fsrsStability,
     fsrsDifficulty = fsrsDifficulty, fsrsLastReviewAt = fsrsLastReviewAt,
+    refKey = refKey,
 )
 
 @Serializable
@@ -439,13 +465,15 @@ private data class BackupQaHistory(
     val question: String,
     val answer: String,
     val createdAt: Long,
+    val quote: String = "",
+    val myGuess: String = "",
 )
 
 private fun QaHistoryEntity.toBackup() =
-    BackupQaHistory(id, bookId, chapterId, chapterTitle, question, answer, createdAt)
+    BackupQaHistory(id, bookId, chapterId, chapterTitle, question, answer, createdAt, quote, myGuess)
 
 private fun BackupQaHistory.toEntity() =
-    QaHistoryEntity(id, bookId, chapterId, chapterTitle, question, answer, createdAt)
+    QaHistoryEntity(id, bookId, chapterId, chapterTitle, question, answer, createdAt, quote, myGuess)
 
 @Serializable
 private data class BackupParaMemo(
@@ -459,13 +487,60 @@ private data class BackupParaMemo(
     val createdAt: Long,
     // v13 存疑条目（待弄懂清单）；默认 'note' 兼容旧备份文件（缺字段反序列化不炸）
     val kind: String = ParaMemoEntity.KIND_NOTE,
+    val resolved: Boolean = false,
+    val resolvedAt: Long? = null,
+    val aiAnswer: String? = null,
 )
 
 private fun ParaMemoEntity.toBackup() =
-    BackupParaMemo(id, bookId, chapterId, paraId, paraIdx, quote, text, createdAt, kind)
+    BackupParaMemo(id, bookId, chapterId, paraId, paraIdx, quote, text, createdAt, kind, resolved, resolvedAt, aiAnswer)
 
 private fun BackupParaMemo.toEntity() =
-    ParaMemoEntity(id, bookId, chapterId, paraId, paraIdx, quote, text, createdAt, kind)
+    ParaMemoEntity(id, bookId, chapterId, paraId, paraIdx, quote, text, createdAt, kind, resolved, resolvedAt, aiAnswer)
+
+@Serializable
+private data class BackupRecallRecord(
+    val id: Long,
+    val bookId: Long,
+    val chapterId: Long,
+    val recallText: String,
+    val score: Int,
+    val grade: String,
+    val coveredJson: String = "[]",
+    val missedJson: String = "[]",
+    val feedback: String = "",
+    val createdAt: Long,
+)
+
+private fun RecallRecordEntity.toBackup() = BackupRecallRecord(
+    id, bookId, chapterId, recallText, score, grade, coveredJson, missedJson, feedback, createdAt,
+)
+
+private fun BackupRecallRecord.toEntity() = RecallRecordEntity(
+    id, bookId, chapterId, recallText, score, grade, coveredJson, missedJson, feedback, createdAt,
+)
+
+@Serializable
+private data class BackupAiUsageLog(
+    val id: Long,
+    val profileId: String,
+    val profileName: String,
+    val model: String,
+    val source: String,
+    val promptTokens: Int,
+    val completionTokens: Int,
+    val totalTokens: Int,
+    val costCny: Double,
+    val createdAt: Long,
+)
+
+private fun AiUsageEntity.toBackup() = BackupAiUsageLog(
+    id, profileId, profileName, model, source, promptTokens, completionTokens, totalTokens, costCny, createdAt,
+)
+
+private fun BackupAiUsageLog.toEntity() = AiUsageEntity(
+    id, profileId, profileName, model, source, promptTokens, completionTokens, totalTokens, costCny, createdAt,
+)
 
 @Serializable
 private data class BackupReadingStat(

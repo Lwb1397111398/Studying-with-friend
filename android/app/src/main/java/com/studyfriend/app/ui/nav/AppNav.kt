@@ -45,6 +45,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.studyfriend.app.data.db.DbValues
+import com.studyfriend.app.data.importer.SharedImportPayload
 import com.studyfriend.app.ui.screens.AiLogScreen
 import com.studyfriend.app.ui.screens.BookOverviewScreen
 import com.studyfriend.app.ui.screens.ChapterAssetsScreen
@@ -81,8 +82,8 @@ object Routes {
     // tab 为可选参数（2026-11-29 一章到底轮）：阅读页「导图」chip 直达总结包导图 Tab
     const val SUMMARY = "summary/{chapterId}?tab={tab}"
     const val OVERVIEW = "overview/{bookId}"
-    // v7 全书搜索页：bookId 限定搜索范围
-    const val SEARCH = "search/{bookId}"
+    // v7 全书搜索页：bookId > 0 限定单书，<= 0 全库跨书检索；支持 tab(0=全要素,1=法条/案例,2=同词对照) 与初始 query
+    const val SEARCH = "search/{bookId}?tab={tab}&q={q}"
 
     fun book(bookId: Long) = "book/$bookId"
     fun read(chapterId: Long, highlight: String? = null, paraId: Long = -1L, fresh: Boolean = false): String {
@@ -96,7 +97,13 @@ object Routes {
     fun summary(chapterId: Long, tab: String? = null) =
         if (tab == null) "summary/$chapterId" else "summary/$chapterId?tab=$tab"
     fun overview(bookId: Long) = "overview/$bookId"
-    fun search(bookId: Long) = "search/$bookId"
+    fun search(bookId: Long, tab: Int = 0, query: String? = null): String {
+        val params = buildList {
+            if (tab != 0) add("tab=$tab")
+            if (!query.isNullOrBlank()) add("q=${android.net.Uri.encode(query)}")
+        }
+        return if (params.isEmpty()) "search/$bookId" else "search/$bookId?${params.joinToString("&")}"
+    }
 }
 
 private data class TabItem(val route: String, val label: String, val icon: ImageVector)
@@ -108,13 +115,30 @@ private val tabs = listOf(
 )
 
 @Composable
-fun AppNav() {
+fun AppNav(
+    pendingSharedImport: SharedImportPayload? = null,
+    onConsumeSharedImport: () -> Unit = {},
+) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
 
     // Activity 级共享：Import 与 TocConfirm 两屏用同一份解析状态
     val importVm: ImportViewModel = viewModel()
+
+    LaunchedEffect(pendingSharedImport) {
+        val payload = pendingSharedImport ?: return@LaunchedEffect
+        onConsumeSharedImport()
+        importVm.reset()
+        payload.titleHint?.takeIf { it.isNotBlank() }?.let { importVm.bookTitle = it }
+        when {
+            payload.uri != null -> importVm.loadFile(payload.uri)
+            !payload.text.isNullOrBlank() -> importVm.loadPasted(payload.text)
+        }
+        navController.navigate(Routes.IMPORT) {
+            launchSingleTop = true
+        }
+    }
 
     // 批B：屏幕常亮从 ImportScreen 上移到应用级——OCR 期间用户可离开导入页让识别
     // 继续跑（App 在前台任意页面都算），黑屏进程被冻结就会中断；busy 结束自动解除
@@ -223,12 +247,15 @@ fun AppNav() {
                     // 长按菜单「查看章节目录」：全书搜索/总览的入口还在章目录页
                     onOpenChapters = { bookId -> navController.navigate(Routes.book(bookId)) },
                     onContinueRead = { chapterId -> navController.navigate(Routes.read(chapterId)) },
+                    onOpenGlobalSearch = { navController.navigate(Routes.search(-1L)) },
                 )
             }
             composable(Routes.REVIEW) {
                 ReviewScreen(
                     // 空态续读卡（第八波）：与书架「继续读」同款直达——Routes.read 进页后位置记忆恢复到段
                     onContinueRead = { chapterId -> navController.navigate(Routes.read(chapterId)) },
+                    onOpenPara = { cid, pid -> navController.navigate(Routes.read(cid, paraId = pid)) },
+                    onCompareTerm = { term -> navController.navigate(Routes.search(-1L, tab = 2, query = term)) },
                 )
             }
             composable(Routes.SETTINGS) {
@@ -321,14 +348,32 @@ fun AppNav() {
             }
             composable(
                 Routes.SEARCH,
-                arguments = listOf(navArgument("bookId") { type = NavType.LongType }),
+                arguments = listOf(
+                    navArgument("bookId") { type = NavType.LongType },
+                    navArgument("tab") {
+                        type = NavType.IntType
+                        defaultValue = 0
+                    },
+                    navArgument("q") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                ),
             ) { entry ->
                 val bookId = entry.arguments?.getLong("bookId") ?: 0L
+                val initialTab = entry.arguments?.getInt("tab") ?: 0
+                val initialQuery = entry.arguments?.getString("q") ?: ""
                 SearchScreen(
                     bookId = bookId,
+                    initialTab = initialTab,
+                    initialQuery = initialQuery,
                     onBack = { navController.popBackStack() },
                     onOpenHit = { chapterId, paraId ->
                         navController.navigate(Routes.read(chapterId, paraId = paraId))
+                    },
+                    onOpenSummary = { chapterId ->
+                        navController.navigate(Routes.summary(chapterId))
                     },
                 )
             }

@@ -56,6 +56,11 @@ object RecallJudge {
                     jsonMode = true,
                     source = "复述判卷",
                     reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
+                    profileId = llm.profileId,
+                    profileName = llm.profileName,
+                    rpmLimit = llm.rpmLimit,
+                    inputPricePerMillion = llm.inputPricePerMillion,
+                    outputPricePerMillion = llm.outputPricePerMillion,
                     messages = listOf(
                         AiMessage("system", systemPrompt),
                         AiMessage("user", userJson(summary, recall)),

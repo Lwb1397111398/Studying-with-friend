@@ -20,6 +20,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -31,15 +32,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.ai.AiLogBus
 import com.studyfriend.app.data.ai.AiLogSession
 import com.studyfriend.app.data.ai.AiLogState
+import com.studyfriend.app.data.db.AiUsageSummaryRow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * AI 运行日志页（2026-11-28）：老板诉求「以前完全不知道 AI 有没有运转、速度如何」——
@@ -50,6 +56,14 @@ import kotlinx.coroutines.delay
 @Composable
 fun AiLogScreen(onBack: () -> Unit) {
     val sessions by AiLogBus.snapshots.collectAsState()
+    val app = LocalContext.current.applicationContext as? StudyApp
+    val scope = rememberCoroutineScope()
+    val usageSummary by (app?.database?.aiUsageDao()?.summaryFlow())
+        ?.collectAsState(initial = AiUsageSummaryRow(0, 0L, 0L, 0L, 0.0))
+        ?: remember { mutableStateOf(AiUsageSummaryRow(0, 0L, 0L, 0L, 0.0)) }
+    val usageLogs by (app?.database?.aiUsageDao()?.recentFlow())
+        ?.collectAsState(initial = emptyList())
+        ?: remember { mutableStateOf(emptyList()) }
 
     // 活跃调用存在时每 250ms 驱动一次重组：排队时长/已出字数/实时速度跟着跳，
     // 老板能直观看到「在动」。全部终态后停表不再空转
@@ -79,10 +93,10 @@ fun AiLogScreen(onBack: () -> Unit) {
             )
         },
     ) { padding ->
-        if (sessions.isEmpty()) {
+        if (sessions.isEmpty() && usageSummary.calls == 0) {
             EmptyState(
                 title = "还没有 AI 调用记录",
-                subtitle = "粗读、讲解、随手问、总结等触发后，这里会实时显示每次调用的流式输出、首字速度与耗时",
+                subtitle = "粗读、讲解、随手问、总结等触发后，这里会实时显示每次调用的流式输出、首字速度、Token 与成本",
                 icon = Icons.Filled.Refresh,
                 modifier = Modifier
                     .padding(padding)
@@ -102,7 +116,45 @@ fun AiLogScreen(onBack: () -> Unit) {
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp, 8.dp, 16.dp, 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (usageSummary.calls > 0) {
+                        item(key = "usage-ledger-summary") {
+                            UsageLedgerCard(
+                                summary = usageSummary,
+                                onClear = {
+                                    scope.launch { app?.database?.aiUsageDao()?.clearAll() }
+                                },
+                            )
+                        }
+                    }
                     items(sessions, key = { it.id }) { s -> AiLogCard(s, nowMs.value) }
+                    if (sessions.isEmpty() && usageLogs.isNotEmpty()) {
+                        items(usageLogs.take(30), key = { "u-${it.id}" }) { row ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "${row.source} · ${row.model}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val costText = if (row.costCny > 0.0) " · ¥${"%.4f".format(row.costCny)}" else ""
+                                    Text(
+                                        "${row.totalTokens} tok (入${row.promptTokens}/出${row.completionTokens})$costText",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -236,10 +288,42 @@ private fun statsLine(s: AiLogSession, nowMs: Long): String = when (s.state) {
         }
         s.endMs?.let { end -> parts.add("共 ${s.chars} 字 / ${AiLogBus.fmtSec((end - s.startMs) / 1000.0)}") }
             ?: parts.add("共 ${s.chars} 字")
+        if (s.totalTokens > 0) {
+            val cost = if (s.costCny > 0.0) " · ¥${"%.4f".format(s.costCny)}" else ""
+            parts.add("${s.totalTokens} tok (入${s.promptTokens}/出${s.completionTokens})$cost")
+        }
         parts.joinToString(" · ")
     }
     AiLogState.ERROR -> "失败：${s.error ?: "未知错误"}"
     AiLogState.CANCELLED -> "已取消（已出 ${s.chars} 字）"
+}
+
+@Composable
+private fun UsageLedgerCard(
+    summary: AiUsageSummaryRow,
+    onClear: () -> Unit,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Token 与成本账本（已记录 ${summary.calls} 次）", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "总 ${summary.totalTokens} tok（输入 ${summary.promptTokens} / 输出 ${summary.completionTokens}） · 估算 ¥${"%.4f".format(summary.totalCostCny)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedButton(onClick = onClear) { Text("清零账本") }
+        }
+    }
 }
 
 private fun timeLabel(startMs: Long): String =

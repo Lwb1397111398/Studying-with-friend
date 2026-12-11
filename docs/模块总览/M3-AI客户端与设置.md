@@ -28,6 +28,14 @@
 | 云同步（WebDAV，第 2 期） | 设置页（`SettingsScreen` 云同步卡 + 配置弹窗） | **运作流程**：用户填写服务器地址（内置「坚果云」快捷填充 `https://dav.jianguoyun.com/dav/`）、账号、应用密码与远端目录 `StudyFriend` → `SettingsRepository.saveWebDavConfig` 将密码交 `SecretStore` 加密后存 `webdav_password_enc`（`_enc` 后缀随 `BackupManager.SETTING_ENC_SUFFIX` 自动排除导出/恢复）；点击「测试连接」走 `SettingsViewModel.testWebDavConnection` 调用 `OkHttpWebDavClient.testConnection()`；点击「立即同步」先检查并按需保存改动再跑 `WebDavSyncEngine.sync()`，实时推送进度并写回 `webdav_last_sync_at`/`webdav_last_sync_summary`，失败同步记入 `DiagLog`。 |
 | AI 最大并发（2026-12-11） | 设置页「AI 最大并发」卡（步进 1..10，默认 3） | 老板诉求「能并发的地方按最大并发来，只能串行的一个个来」。存 `ai_max_concurrency`（`SettingsRepository.aiMaxConcurrency`，坏值回退 3）。`data/ai/AiConcurrency.kt` = 共享许可池（`Semaphore`），全社会把**同一个实例**传给粗读/讲解/总结三个 Planner，章级并行 × 章内单元级并行合计在途请求恒 ≤ 设置值。可并发：章与章、讲解单元、粗读块；只能串行：章内粗读→讲解→总结、收尾全书总览。许可只包住单次请求（重试退避在许可外）。1 = 全串联（旧行为）。**全局 RPM 限流（旧 `AiRateLimiter` 每分钟 15 次）已于 2026-12-11 按老板要求整体删除**（文件与测试一并删除）：现在只有「同时在途」这一道自设闸，请求节奏交给服务商——撞 429 由各 Planner 的块级/单元级退避重试兜底（不计失败）。 |
 | 断流检测（2026-12-11） | AiClient.chat | SSE 收到 EOF 不再一律当成功：**一个 data 行都没收到就结束**（服务端 200 后立刻断，网关抖动/中间设备掐连接）→ 抛可重试的 `AiException`（旧实现会当成功返回空串，上层只能靠解析失败间接兜）；有内容但没发 `[DONE]` 的中转照旧按正常结束（进程内只记一次 DiagLog 警告防刷屏）。卡住不动仍由 `readTimeout`（默认 90s，视觉 180s）断开并重试。 |
+| **中转站 AI 深度升级（第 3 期）** | AiClient / Models / AiLog | ① `AiClient` 兼容解析流式与非流式 `delta.reasoning_content` / `delta.reasoning`，推给 `ChatRequest.onThink` 折叠思考区并计入 `AiLogBus`；② 模型档案「思考强度」新增 `"none"`（「关闭」）档，`LlmProfile` 请求撞 HTTP 400 自动剥离 `reasoning_effort` / `stream_options` 后降级重发并保留原有 `jsonMode` 回落路径；③ 修复 `chatJsonFallback` 末尾误挂 `assistant` 消息导致部分端点 400 拒收，统一改在末尾追加 `user` 纠偏提示；④ `include_usage` 捕获 `promptTokens`/`completionTokens`/`totalTokens`，按 `LlmProfile` 单价计算人民币费用写入 `ai_usage_logs`，`AiLogScreen` 新增「Token 与费用账本」页签统计今日与累计花销；⑤ 新增 `ProfileRateLimiter.kt` 实现按 `LlmProfile` 独立可配 RPM 平滑限流（默认 0=不限）。 |
+
+## 入口文件
+
+- `android/app/src/main/java/com/studyfriend/app/data/ai/`（`AiClient.kt`、`ProfileRateLimiter.kt`、`AiLogBus.kt`、`AiConcurrency.kt`、`PromptLoader.kt`、`SecretCrypto.kt`、`SecretStore.kt`）
+- `android/app/src/main/java/com/studyfriend/app/data/LlmProfiles.kt`、`android/app/src/main/java/com/studyfriend/app/data/SettingsRepository.kt`
+- `android/app/src/main/java/com/studyfriend/app/ui/screens/ModelsScreen.kt`、`ModelsViewModel.kt`、`AiLogScreen.kt`、`SettingsScreen.kt`、`SettingsViewModel.kt`
+- `android/app/src/test/java/com/studyfriend/app/data/ai/AiClientTest.kt`、`ProfileRateLimiterTest.kt`、`AiLogBusTest.kt`、`android/app/src/test/java/com/studyfriend/app/data/SettingsRepoTest.kt`
 
 ## 关键文件
 
@@ -92,4 +100,4 @@ test/.../AiClientTest.kt       14 用例（listModels 解析/裸数组容错/脏
 
 ## 最后更新
 
-2026-12-11 · 第 2 期接入 WebDAV 云同步配置与交互：`SettingsRepository` 新增 `webdav_password_enc`（`_enc` 密钥排除备份）及 6 个 WebDAV 配置键；`SettingsViewModel` 与 `SettingsScreen` 补全云同步卡、坚果云预设、密文密码框、测试连接与同步进度条；720dp 宽屏居中收口。
+2026-12-11 · 第 3 期中转站 AI 深度升级：`AiClient` 兼容 `delta.reasoning_content`/`reasoning` 思考通道、支持 `none` 关闭思考与 HTTP 400 参数剥离降级，修复 `chatJsonFallback` 末尾 `assistant` 报错；新增 `include_usage` Token 与人民币成本账本（`ai_usage_logs` + `AiLogScreen`）及按档案独立可配 `ProfileRateLimiter`（RPM 平滑限流）。

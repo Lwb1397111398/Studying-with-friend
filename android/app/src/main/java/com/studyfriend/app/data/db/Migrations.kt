@@ -336,8 +336,68 @@ val MIGRATION_13_14 = object : Migration(13, 14) {
     }
 }
 
+/** v14 -> v15：学科模板/错题双向键/问答原文与猜测/存疑销账/合书复述/AI成本账本/FTS4检索 */
+val MIGRATION_14_15 = object : Migration(14, 15) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE books ADD COLUMN subject TEXT NOT NULL DEFAULT 'LAW'")
+        db.execSQL("ALTER TABLE review_items ADD COLUMN refKey TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE qa_history ADD COLUMN quote TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE qa_history ADD COLUMN myGuess TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE para_memos ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE para_memos ADD COLUMN resolvedAt INTEGER")
+        db.execSQL("ALTER TABLE para_memos ADD COLUMN aiAnswer TEXT")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `recall_records` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`bookId` INTEGER NOT NULL, " +
+                "`chapterId` INTEGER NOT NULL, " +
+                "`recallText` TEXT NOT NULL, " +
+                "`score` INTEGER NOT NULL, " +
+                "`grade` TEXT NOT NULL, " +
+                "`coveredJson` TEXT NOT NULL, " +
+                "`missedJson` TEXT NOT NULL, " +
+                "`feedback` TEXT NOT NULL, " +
+                "`createdAt` INTEGER NOT NULL, " +
+                "FOREIGN KEY(`bookId`) REFERENCES `books`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE , " +
+                "FOREIGN KEY(`chapterId`) REFERENCES `chapters`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_recall_records_bookId` ON `recall_records` (`bookId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_recall_records_chapterId` ON `recall_records` (`chapterId`)")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `ai_usage_logs` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`profileId` TEXT NOT NULL, " +
+                "`profileName` TEXT NOT NULL, " +
+                "`model` TEXT NOT NULL, " +
+                "`source` TEXT NOT NULL, " +
+                "`promptTokens` INTEGER NOT NULL, " +
+                "`completionTokens` INTEGER NOT NULL, " +
+                "`totalTokens` INTEGER NOT NULL, " +
+                "`costCny` REAL NOT NULL, " +
+                "`createdAt` INTEGER NOT NULL)",
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_usage_logs_createdAt` ON `ai_usage_logs` (`createdAt`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_usage_logs_profileId` ON `ai_usage_logs` (`profileId`)")
+        db.execSQL(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS `search_fts` USING FTS4(" +
+                "`bookId` INTEGER NOT NULL, " +
+                "`chapterId` INTEGER NOT NULL, " +
+                "`paraIdx` INTEGER NOT NULL, " +
+                "`elemType` TEXT NOT NULL, " +
+                "`targetId` INTEGER NOT NULL, " +
+                "`bookTitle` TEXT NOT NULL, " +
+                "`title` TEXT NOT NULL, " +
+                "`snippet` TEXT NOT NULL, " +
+                "`tokens` TEXT NOT NULL, " +
+                "notindexed=`bookId`, notindexed=`chapterId`, notindexed=`paraIdx`, " +
+                "notindexed=`elemType`, notindexed=`targetId`, notindexed=`bookTitle`, " +
+                "notindexed=`title`, notindexed=`snippet`)",
+        )
+    }
+}
+
 val MIGRATIONS: Array<Migration> = arrayOf(
     MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
     MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
-    MIGRATION_13_14,
+    MIGRATION_13_14, MIGRATION_14_15,
 )

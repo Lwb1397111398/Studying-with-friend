@@ -16,11 +16,17 @@ data class LlmProfile(
     val model: String,
     val temperature: Double = 0.3,
     /**
-     * 思考强度（2026-11-28 老板诉求）："" = 跟随服务商默认（不传参数，旧档案兼容）；
-     * low / medium / high = 请求体带 reasoning_effort（OpenAI 兼容口径）。
+     * 思考强度（2026-11-28 老板诉求；第 3 期新增 "none" 关闭）："" = 跟随服务商默认（不传参数，旧档案兼容）；
+     * none / low / medium / high = 请求体带 reasoning_effort（OpenAI 兼容口径）。
      * 仅文本链路消费；视觉转写不传（转写是纯提取任务，思考拖慢且部分视觉模型拒收）。
      */
     val reasoningEffort: String = "",
+    /** 每分钟请求数上限（RPM）：0 或负数表示不限速 */
+    val rpmLimit: Int = 0,
+    /** 输入单价（人民币元 / 百万 Token）：0.0 表示未配置单价 */
+    val inputPricePerMillion: Double = 0.0,
+    /** 输出单价（人民币元 / 百万 Token）：0.0 表示未配置单价 */
+    val outputPricePerMillion: Double = 0.0,
 )
 
 /**
@@ -48,9 +54,21 @@ data class ResolvedLlm(
     val apiKey: String,
     val model: String,
     val temperature: Double,
-    /** 思考强度："" = 不传（服务商默认）；low/medium/high 透传 reasoning_effort */
+    /** 思考强度："" = 不传（服务商默认）；none/low/medium/high 透传 reasoning_effort */
     val reasoningEffort: String = "",
+    val rpmLimit: Int = 0,
+    val inputPricePerMillion: Double = 0.0,
+    val outputPricePerMillion: Double = 0.0,
 )
+
+fun com.studyfriend.app.data.ai.ChatRequest.withProfile(llm: ResolvedLlm): com.studyfriend.app.data.ai.ChatRequest =
+    copy(
+        profileId = llm.profileId,
+        profileName = llm.profileName,
+        rpmLimit = llm.rpmLimit,
+        inputPricePerMillion = llm.inputPricePerMillion,
+        outputPricePerMillion = llm.outputPricePerMillion,
+    )
 
 /** 档案页快照：档案列表 + 分配 + 哪些档案已存 Key（明文不出库，keyIds 供 UI 显示状态） */
 data class LlmSettings(

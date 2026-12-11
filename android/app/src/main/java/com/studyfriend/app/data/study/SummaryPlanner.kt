@@ -78,7 +78,8 @@ class SummaryPlanner(
         if (paragraphs.none { it.aiAction != "NONE" }) {
             throw PlannerException("本章还没有粗读标注，请先完成粗读")
         }
-        val systemPrompt = PromptLoader.load(context, PROMPT_SUMMARY)
+        val bookSubject = db.studyLoopDao().bookSubject(chapter.bookId) ?: DbValues.SUBJECT_LAW
+        val systemPrompt = PromptLoader.load(context, PROMPT_SUMMARY, bookSubject)
 
         // 讲解卡按锚段归位：note 只挂锚段条目（M5 §2.1）
         val notes = db.paraNoteDao().byChapterOnce(chapterId)
@@ -96,13 +97,15 @@ class SummaryPlanner(
         val qas = db.qaHistoryDao().latestByChapter(chapterId, LEARNER_QA_MAX)
         val memos = db.paraMemoDao().byChapterOnce(chapterId).takeLast(LEARNER_MEMO_MAX)
         val learner = buildLearnerContext(wrong, qas, memos)
+        val prevChapters = db.studyLoopDao().prevChapterGists(chapter.bookId, chapter.idx)
+            .takeLast(12).map { it.title to it.gist }
 
         var retried = false
         var lastRaw: String? = null
         var bundle: SummaryBundle? = null
         // P1-③ 引用溯源：allowedParaIdx = 进 prompt 的段落 idx 白名单（输出标记超名单的落库前剔除）
         val pack = buildSummaryUserJson(
-            chapter.title, chapter.gist, terms, paragraphs, noteByAnchorIdx, learner,
+            chapter.title, chapter.gist, terms, paragraphs, noteByAnchorIdx, learner, prevChapters,
         )
         for (attempt in 1..PARSE_ATTEMPTS) {
             coroutineContext.ensureActive()
@@ -156,7 +159,7 @@ class SummaryPlanner(
                     chainMd = ParaRef.stripInvalid(result.chainMd) { it in allow },
                     quizJson = QuizCodec.encode(result.questions),
                     model = llm.model,
-                    promptVersion = summaryVersion(learner != null),
+                    promptVersion = summaryVersion(learner != null, bookSubject),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -190,6 +193,11 @@ class SummaryPlanner(
         source = "章末总结",
         temperature = 0.4,
         reasoningEffort = llm.reasoningEffort.takeIf { it.isNotBlank() },
+        profileId = llm.profileId,
+        profileName = llm.profileName,
+        rpmLimit = llm.rpmLimit,
+        inputPricePerMillion = llm.inputPricePerMillion,
+        outputPricePerMillion = llm.outputPricePerMillion,
         // 推理型模型的思考 token 计入 max_tokens：五件套输出长，预算须给足
         maxTokens = AiBudgets.OUTPUT_TOKENS_PLANNER,
         messages = listOf(AiMessage("system", systemPrompt), AiMessage("user", userJson)),
@@ -208,8 +216,13 @@ class SummaryPlanner(
         private const val TAG = "SummaryPlanner"
 
         /** 批D学情：该章有错题/批注/问答记录时版本带 -s1 后缀（学情进输入），无学情书版本不变零重生成 */
-        fun summaryVersion(hasLearnerContext: Boolean): String =
-            if (hasLearnerContext) "$SUMMARY_VERSION-s1" else SUMMARY_VERSION
+        fun summaryVersion(
+            hasLearnerContext: Boolean,
+            subject: String = DbValues.SUBJECT_LAW,
+        ): String {
+            val base = if (subject == DbValues.SUBJECT_LAW) SUMMARY_VERSION else "$SUMMARY_VERSION-${subject.lowercase()}"
+            return if (hasLearnerContext) "$base-s1" else base
+        }
 
         /** 是否当前版本的总结资产（含学情后缀变体）——总览/门控/展示侧过滤统一走这里 */
         fun isCurrentSummary(version: String?): Boolean =

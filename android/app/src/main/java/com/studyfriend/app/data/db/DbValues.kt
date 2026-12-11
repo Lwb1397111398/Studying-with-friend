@@ -6,6 +6,13 @@ object DbValues {
     const val SRC_TXT = "TXT"
     const val SRC_PDF = "PDF"
     const val SRC_PASTE = "PASTE"
+    const val SRC_MD = "MD"
+    const val SRC_DOCX = "DOCX"
+
+    // books.subject：按书切换 AI 提示词模板（默认 LAW，保持存量法学教材提示词行为不变）
+    const val SUBJECT_LAW = "LAW"
+    const val SUBJECT_HUMANITIES = "HUMANITIES"
+    const val SUBJECT_STEM = "STEM"
 
     // books.status
     const val BOOK_IMPORTED = "IMPORTED"
@@ -47,9 +54,15 @@ object DbValues {
     /** 讲解自问作答的 qIndex 基线：章末自测题 ≤5 条，10000 起空间隔离（生成页与错题本两侧共用） */
     const val NOTE_Q_BASE = 10000
 
-    // review_items.itemType（批D）：章末包 / 术语翻转卡
+    // review_items.itemType（批D + 第3期）：章末包 / 术语翻转卡 / 错题本同步卡
     const val ITEM_CHAPTER = "CHAPTER"
     const val ITEM_TERM = "TERM"
+    const val ITEM_WRONG = "WRONG"
+
+    // recall_records.grade（第3期）：合书复述评定档位
+    const val RECALL_GOOD = "GOOD"
+    const val RECALL_PARTIAL = "PARTIAL"
+    const val RECALL_MISSED = "MISSED"
 
     // review_items.fsrsState（P0-① FSRS）：java-fsrs State 枚举值 1/2/3
     const val FSRS_STATE_LEARNING = 1

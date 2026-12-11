@@ -131,6 +131,9 @@ class ModelsViewModel(app: Application) : AndroidViewModel(app) {
                 baseUrl = SettingsRepository.DEFAULT_BASE,
                 model = SettingsRepository.DEFAULT_MODEL,
                 tempText = "0.3",
+                rpmText = "",
+                inputPriceText = "",
+                outputPriceText = "",
                 keyInput = "",
                 hasKey = false,
                 isNew = true,
@@ -143,6 +146,9 @@ class ModelsViewModel(app: Application) : AndroidViewModel(app) {
                 model = p.model,
                 tempText = p.temperature.toString(),
                 effort = p.reasoningEffort,
+                rpmText = if (p.rpmLimit > 0) p.rpmLimit.toString() else "",
+                inputPriceText = if (p.inputPricePerMillion > 0.0) p.inputPricePerMillion.toString() else "",
+                outputPriceText = if (p.outputPricePerMillion > 0.0) p.outputPricePerMillion.toString() else "",
                 keyInput = "",
                 hasKey = keyIds.contains(p.id),
                 isNew = false,
@@ -181,6 +187,27 @@ class ModelsViewModel(app: Application) : AndroidViewModel(app) {
             editorError = null
             try {
                 val temp = AiClient.parseTemperature(ed.tempText)
+                val rpm = ed.rpmText.trim().let { raw ->
+                    if (raw.isEmpty()) 0 else raw.toIntOrNull()?.takeIf { it >= 0 }
+                        ?: run {
+                            editorError = "RPM 限流请填非负整数（0 或留空 = 不限速）"
+                            return@launch
+                        }
+                }
+                val inPrice = ed.inputPriceText.trim().let { raw ->
+                    if (raw.isEmpty()) 0.0 else raw.toDoubleOrNull()?.takeIf { it >= 0.0 }
+                        ?: run {
+                            editorError = "输入单价请填非负数字"
+                            return@launch
+                        }
+                }
+                val outPrice = ed.outputPriceText.trim().let { raw ->
+                    if (raw.isEmpty()) 0.0 else raw.toDoubleOrNull()?.takeIf { it >= 0.0 }
+                        ?: run {
+                            editorError = "输出单价请填非负数字"
+                            return@launch
+                        }
+                }
                 val profile = LlmProfile(
                     id = ed.id.ifBlank { UUID.randomUUID().toString().substring(0, 8) },
                     name = ed.name.trim().ifBlank { "档案" },
@@ -188,6 +215,9 @@ class ModelsViewModel(app: Application) : AndroidViewModel(app) {
                     model = model,
                     temperature = temp,
                     reasoningEffort = ed.effort,
+                    rpmLimit = rpm,
+                    inputPricePerMillion = inPrice,
+                    outputPricePerMillion = outPrice,
                 )
                 repo.saveProfile(profile, ed.keyInput.takeIf { it.isNotBlank() })
                 editor = null
@@ -275,6 +305,11 @@ class ModelsViewModel(app: Application) : AndroidViewModel(app) {
                         maxTokens = 2048,
                         source = "连通测试",
                         reasoningEffort = ed.effort.takeIf { it.isNotBlank() },
+                        profileId = ed.id.ifBlank { "test-${ed.model.trim()}" },
+                        profileName = ed.name.trim(),
+                        rpmLimit = ed.rpmText.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                        inputPricePerMillion = ed.inputPriceText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0,
+                        outputPricePerMillion = ed.outputPriceText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0,
                         messages = listOf(AiMessage("user", "ping")),
                     ),
                 ) { delta -> editorLiveDelta += delta }
@@ -457,8 +492,11 @@ data class ProfileEditor(
     val baseUrl: String,
     val model: String,
     val tempText: String,
-    /** 思考强度："": 默认（不传）；low / medium / high（弹层四枚 chip 单选） */
+    /** 思考强度："": 默认（不传）；none / low / medium / high */
     val effort: String = "",
+    val rpmText: String = "",
+    val inputPriceText: String = "",
+    val outputPriceText: String = "",
     val keyInput: String,
     val hasKey: Boolean,
     val isNew: Boolean,

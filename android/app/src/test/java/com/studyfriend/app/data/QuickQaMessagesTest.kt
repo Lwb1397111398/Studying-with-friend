@@ -104,6 +104,40 @@ class QuickQaMessagesTest {
         assertFalse(msgs[1].content.contains("猜".repeat(501)))
     }
 
+    @Test
+    fun followUp_preservesMyGuessWhenPresentInTurn() {
+        val history = listOf(QuickQa.Turn(QuickQa.ASK_GUESS_CHECK, "猜得对", myGuess = "善意取得要求受让人善意且无重大过失"))
+        val msgs = QuickQa.messages("SYS", ctx(), history, "追问细节")
+        assertTrue("首轮 Turn 含 myGuess 时应带入", msgs[1].content.contains("\"my_guess\":\"善意取得要求受让人善意且无重大过失\""))
+        val history2 = listOf(
+            QuickQa.Turn("先问别的", "答1"),
+            QuickQa.Turn(QuickQa.ASK_GUESS_CHECK, "猜对大半", myGuess = "猜是交付即转移"),
+        )
+        val msgs2 = QuickQa.messages("SYS", ctx(), history2, "第三问")
+        assertTrue(msgs2[3].content.contains("猜是交付即转移"))
+    }
+
+    @Test
+    fun longParagraph_centeredCropPreservesTailSelection_andCarriesBookAndNote() {
+        val longPara = "前".repeat(1200) + "【核心关键条文】" + "后".repeat(400)
+        val richCtx = QuickQa.Ctx(
+            chapterTitle = "物权法",
+            gist = "大意",
+            selection = "【核心关键条文】",
+            paragraph = longPara,
+            prev = null,
+            next = null,
+            bookTitle = "民法物权",
+            author = "王泽鉴",
+            existingNote = "这里讲所有权变动的公示原则",
+        )
+        val json = QuickQa.userMessage(richCtx, "为何？")
+        assertTrue(json.contains("\"book\":\"民法物权\""))
+        assertTrue(json.contains("\"author\":\"王泽鉴\""))
+        assertTrue(json.contains("\"existing_note\":\"这里讲所有权变动的公示原则\""))
+        assertTrue("居中裁剪后必须保留 1200 字以后的选中词句", json.contains("【核心关键条文】"))
+    }
+
     /** 从首轮带上下文的 user JSON 里取出 question 字段值 */
     private fun extractQuestion(content: String): String {
         val key = "\"question\":\""

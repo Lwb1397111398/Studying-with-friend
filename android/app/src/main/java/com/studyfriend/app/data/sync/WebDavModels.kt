@@ -93,6 +93,7 @@ data class RemoteBookContent(
     val paraNotes: List<SyncParaNote> = emptyList(),
     val chapterAssets: List<SyncChapterAsset> = emptyList(),
     val figures: List<SyncFigure> = emptyList(),
+    val subject: String = "LAW",
 )
 
 @Serializable
@@ -178,6 +179,7 @@ data class RemoteBookState(
     val qaHistory: List<SyncQa> = emptyList(),
     val quizAttempts: List<SyncQuizAttempt> = emptyList(),
     val reviewItems: List<SyncReviewItem> = emptyList(),
+    val recallRecords: List<SyncRecallRecord> = emptyList(),
     /** day (yyyy-MM-dd) -> (deviceId -> minutes)；各设备独立累计后求 max 再 sum */
     val readingStats: Map<String, Map<String, Int>> = emptyMap(),
     val deletedBookmarks: Map<String, Long> = emptyMap(),
@@ -208,6 +210,9 @@ data class SyncMemo(
     val text: String,
     val createdAt: Long,
     val kind: String = "note",
+    val resolved: Boolean = false,
+    val resolvedAt: Long? = null,
+    val aiAnswer: String? = null,
 )
 
 @Serializable
@@ -216,6 +221,20 @@ data class SyncQa(
     val chapterTitle: String,
     val question: String,
     val answer: String,
+    val createdAt: Long,
+    val quote: String = "",
+    val myGuess: String = "",
+)
+
+@Serializable
+data class SyncRecallRecord(
+    val chapterIdx: Int,
+    val recallText: String,
+    val score: Int,
+    val grade: String,
+    val coveredJson: String = "[]",
+    val missedJson: String = "[]",
+    val feedback: String = "",
     val createdAt: Long,
 )
 
@@ -242,6 +261,7 @@ data class SyncReviewItem(
     val fsrsStability: Double? = null,
     val fsrsDifficulty: Double? = null,
     val fsrsLastReviewAt: Long? = null,
+    val refKey: String = "",
 )
 
 // ============ 本机同步元数据（存 filesDir/sync/local_state.json） ============

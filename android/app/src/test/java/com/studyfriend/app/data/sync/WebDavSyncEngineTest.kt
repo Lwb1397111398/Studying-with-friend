@@ -393,4 +393,72 @@ class WebDavSyncEngineTest {
         bm.restoreFrom(ByteArrayInputStream(emptyBackup))
         assertEquals("app-secret-123", repo.decryptWebDavPasswordOrNull())
     }
+
+    @Test
+    fun syncV15Fields_subjectDoubtResolveQaAndRecallsRoundtripAndMerge() = runBlocking {
+        val bookA = dbA.bookDao().insert(
+            BookEntity(
+                title = "物理导论", author = "费曼", sourceType = DbValues.SRC_MD, filePath = "",
+                status = DbValues.BOOK_READY, totalChapters = 1, overviewJson = null,
+                createdAt = 100L, updatedAt = 200L, subject = DbValues.SUBJECT_STEM,
+            ),
+        )
+        val chA = dbA.chapterDao().insertAll(
+            listOf(ChapterEntity(bookId = bookA, idx = 0, title = "量子力学基础", readState = DbValues.READ_NOT, gist = null, keyTermsJson = null)),
+        )[0]
+        val parasA = dbA.paragraphDao().insertAll(
+            listOf(ParagraphEntity(chapterId = chA, idx = 0, text = "波函数描述概率幅。", role = DbValues.ROLE_BODY)),
+        )
+        val doubtAId = dbA.paraMemoDao().insert(
+            ParaMemoEntity(
+                bookId = bookA, chapterId = chA, paraId = parasA[0], paraIdx = 0,
+                quote = "概率幅", text = "与概率密度的差别", createdAt = 300L, kind = ParaMemoEntity.KIND_DOUBT,
+            ),
+        )
+        dbA.qaHistoryDao().insert(
+            com.studyfriend.app.data.db.QaHistoryEntity(
+                bookId = bookA, chapterId = chA, chapterTitle = "量子力学基础",
+                question = "能直接相加吗", answer = "概率幅可直接叠加", createdAt = 400L,
+                quote = "波函数描述概率幅", myGuess = "猜是平方相加",
+            ),
+        )
+        dbA.recallRecordDao().insert(
+            com.studyfriend.app.data.db.RecallRecordEntity(
+                bookId = bookA, chapterId = chA, recallText = "复数幅度的模平方是概率",
+                score = 90, grade = DbValues.RECALL_GOOD, createdAt = 500L,
+            ),
+        )
+
+        val engineA = WebDavSyncEngine(dbA, dirA, transport, nowProvider = ::nextNow)
+        val engineB = WebDavSyncEngine(dbB, dirB, transport, nowProvider = ::nextNow)
+        engineA.sync()
+        engineB.sync()
+
+        val bookB = dbB.backupDao().allBooks().single()
+        assertEquals(DbValues.SUBJECT_STEM, bookB.subject)
+        val qaB = dbB.backupDao().allQaHistory().single()
+        assertEquals("波函数描述概率幅", qaB.quote)
+        assertEquals("猜是平方相加", qaB.myGuess)
+        assertEquals(90, dbB.recallRecordDao().allOnce().single().score)
+
+        // B 销账该存疑并保存 AI 解答 + 新增复述记录，同步后 A 应同步更新
+        val doubtB = dbB.backupDao().allParaMemos().single()
+        dbB.studyLoopDao().resolveDoubt(doubtB.id, true, 900L, "概率幅为复数可直接叠加")
+        val chB = dbB.chapterDao().byBook(bookB.id).single()
+        dbB.recallRecordDao().insert(
+            com.studyfriend.app.data.db.RecallRecordEntity(
+                bookId = bookB.id, chapterId = chB.id, recallText = "第二次复述",
+                score = 85, grade = DbValues.RECALL_GOOD, createdAt = 950L,
+            ),
+        )
+
+        engineB.sync()
+        engineA.sync()
+
+        val updatedDoubtA = dbA.studyLoopDao().memoById(doubtAId)!!
+        assertTrue(updatedDoubtA.resolved)
+        assertEquals(900L, updatedDoubtA.resolvedAt)
+        assertEquals("概率幅为复数可直接叠加", updatedDoubtA.aiAnswer)
+        assertEquals(2, dbA.recallRecordDao().allOnce().size)
+    }
 }

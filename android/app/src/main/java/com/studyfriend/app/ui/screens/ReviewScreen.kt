@@ -69,13 +69,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.db.DbValues
+import com.studyfriend.app.data.db.DoubtWithBookRow
 import com.studyfriend.app.data.db.DueItem
 import com.studyfriend.app.data.study.DAY_MS
+import com.studyfriend.app.data.study.DoubtBatchAssistant
 import com.studyfriend.app.data.study.Fsrs
 import com.studyfriend.app.data.study.QuizQuestion
 import com.studyfriend.app.data.study.ReviewVerdict
@@ -84,6 +87,7 @@ import com.studyfriend.app.data.study.aggregateVerdict
 import com.studyfriend.app.data.study.DedupedTerm
 import com.studyfriend.app.data.study.nextStreakMilestone
 import com.studyfriend.app.data.study.streakMilestoneHit
+import com.studyfriend.app.ui.components.DoubtBatchDialog
 import com.studyfriend.app.ui.components.SegmentedTabs
 import com.studyfriend.app.ui.theme.AdaptiveDimens
 import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
@@ -97,6 +101,8 @@ import com.studyfriend.app.ui.theme.ReadableWidthBox
 @Composable
 fun ReviewScreen(
     onContinueRead: (chapterId: Long) -> Unit = {},
+    onOpenPara: (chapterId: Long, paraId: Long) -> Unit = { ch, _ -> onContinueRead(ch) },
+    onCompareTerm: (term: String) -> Unit = {},
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
     val vm: ReviewViewModel = viewModel(factory = ReviewViewModel.factory(app))
@@ -137,7 +143,7 @@ fun ReviewScreen(
                 onToggleExpand = { vm.toggleWrongExpand(it) },
                 onRetest = { vm.startWrongRetest(it) },
             )
-            else -> termsPaneItems(
+            2 -> termsPaneItems(
                 data = vm.termsData,
                 expandedChapter = vm.expandedTermChapter,
                 onToggleChapter = { vm.toggleTermChapter(it) },
@@ -149,8 +155,33 @@ fun ReviewScreen(
                         ).show()
                     }
                 },
+                onCompareTerm = onCompareTerm,
+            )
+            else -> doubtPaneItems(
+                rows = vm.doubts,
+                onOpenDoubt = { row -> onOpenPara(row.chapterId, row.paraId) },
+                onResolveDoubt = { id, resolved -> vm.resolveDoubt(id, resolved) },
+                onOpenBatch = { vm.openDoubtBatch() },
             )
         }
+    }
+
+    if (vm.showDoubtBatch) {
+        val batchItems = vm.doubts.orEmpty()
+            .filter { !it.resolved }
+            .map { d ->
+                DoubtBatchAssistant.DoubtItem(
+                    id = d.id,
+                    bookTitle = d.bookTitle,
+                    chapterTitle = d.chapterTitle,
+                    quote = d.quote,
+                    question = d.text,
+                )
+            }
+        DoubtBatchDialog(
+            items = batchItems,
+            onDismiss = { vm.dismissDoubtBatch() },
+        )
     }
 
     if (isExpanded) {
@@ -240,6 +271,11 @@ internal data class ReadingSummary(
     val streakDays: Int,
     val totalMinutes: Int,
     val byDay: List<com.studyfriend.app.data.db.DayMinutes> = emptyList(),
+    val recallCount: Int = 0,
+    val recallAvgScore: Int? = null,
+    val quizTotal: Int = 0,
+    val quizCorrect: Int = 0,
+    val unresolvedDoubts: Int = 0,
 )
 
 internal const val DEFAULT_GOAL_MINUTES = 30
@@ -260,6 +296,7 @@ private fun ReadingStatsCard(stats: ReadingSummary?, goalMinutes: Int) {
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
+        Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
             // 今日格：目标进度环 + 时长（达成目标后环满圈）
             Row(
@@ -298,6 +335,29 @@ private fun ReadingStatsCard(stats: ReadingSummary?, goalMinutes: Int) {
                 value = formatMinutes(stats?.totalMinutes ?: 0),
                 modifier = Modifier.weight(1f),
             )
+        }
+        if (stats != null && (stats.recallCount > 0 || stats.quizTotal > 0 || stats.unresolvedDoubts > 0)) {
+            val parts = buildList {
+                if (stats.recallCount > 0) {
+                    val avgText = stats.recallAvgScore?.let { "均分 $it" } ?: "已判卷"
+                    add("复述 ${stats.recallCount} 次（$avgText）")
+                }
+                if (stats.quizTotal > 0) {
+                    val pct = (stats.quizCorrect * 100) / stats.quizTotal
+                    add("自测正确率 $pct%（${stats.quizCorrect}/${stats.quizTotal}）")
+                }
+                if (stats.unresolvedDoubts > 0) {
+                    add("待解存疑 ${stats.unresolvedDoubts} 条")
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Text(
+                parts.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+        }
         }
     }
 }
@@ -481,11 +541,11 @@ private fun StatCell(label: String, value: String, emphasized: Boolean = false, 
     }
 }
 
-/** 三 Tab 胶囊分段：统一走共享 SegmentedTabs 组件 */
+/** 四 Tab 胶囊分段：统一走共享 SegmentedTabs 组件 */
 @Composable
 private fun ReviewTabs(selected: Int, onSelect: (Int) -> Unit) {
     SegmentedTabs(
-        titles = listOf("今日复习", "错题本", "术语"),
+        titles = listOf("今日复习", "错题本", "术语", "存疑"),
         selectedIndex = selected,
         onSelect = onSelect,
     )
@@ -608,7 +668,11 @@ private fun LazyListScope.duePaneItems(
                 Column(Modifier.weight(1f)) {
                     Text(d.item.title, style = MaterialTheme.typography.titleSmall)
                     Text(
-                        if (d.item.itemType == DbValues.ITEM_TERM) "术语卡 · ${d.bookTitle}" else d.bookTitle,
+                        when (d.item.itemType) {
+                            DbValues.ITEM_TERM -> "术语卡 · ${d.bookTitle}"
+                            DbValues.ITEM_WRONG -> "错题巩固 · ${d.bookTitle}"
+                            else -> d.bookTitle
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1027,6 +1091,7 @@ private fun LazyListScope.termsPaneItems(
     expandedChapter: String?,
     onToggleChapter: (String) -> Unit,
     onScheduleBookTerms: (TermBookGroup, List<DedupedTerm>) -> Unit,
+    onCompareTerm: (String) -> Unit = {},
 ) {
     when {
         data == null -> item(key = "terms_loading") {
@@ -1085,7 +1150,12 @@ private fun LazyListScope.termsPaneItems(
                             if (expandedChapter == chKey) {
                                 Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     ch.terms.forEach { t ->
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .clickable { onCompareTerm(t.term) },
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
                                             Text(
                                                 t.term,
                                                 style = MaterialTheme.typography.bodyMedium,
@@ -1104,6 +1174,109 @@ private fun LazyListScope.termsPaneItems(
                             }
                         }
                         HorizontalDivider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Tab 3：跨书存疑汇总 ----------
+
+private fun LazyListScope.doubtPaneItems(
+    rows: List<DoubtWithBookRow>?,
+    onOpenDoubt: (DoubtWithBookRow) -> Unit,
+    onResolveDoubt: (id: Long, resolved: Boolean) -> Unit,
+    onOpenBatch: () -> Unit,
+) {
+    when {
+        rows == null -> item(key = "doubts_loading") {
+            Box(
+                Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator() }
+        }
+        rows.isEmpty() -> item(key = "doubts_empty") {
+            EmptyState(
+                title = "还没有跨书存疑",
+                subtitle = "阅读时选中句子点「记一笔」并打开「存疑」，会汇集到这里集中问 AI",
+                icon = Icons.Filled.Star,
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+            )
+        }
+        else -> {
+            val unresolved = rows.count { !it.resolved }
+            item(key = "doubts_header") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (unresolved > 0) "待弄懂 $unresolved 条 · 已弄懂 ${rows.size - unresolved} 条"
+                        else "全部 ${rows.size} 条均已弄懂",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (unresolved > 0) {
+                        OutlinedButton(onClick = onOpenBatch) {
+                            Text("一键集中问 AI")
+                        }
+                    }
+                }
+            }
+            items(rows, key = { "doubt_${it.id}" }) { row ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 5.dp)
+                        .clickable { onOpenDoubt(row) },
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "《${row.bookTitle}》· ${row.chapterTitle}" + if (row.resolved) " · 已弄懂" else "",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (row.resolved) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (row.quote.isNotBlank()) {
+                                Text(
+                                    "「${row.quote}」",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        textDecoration = if (row.resolved) TextDecoration.LineThrough else null,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (row.text.isNotBlank()) {
+                                Text(
+                                    "疑问：${row.text}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                            if (!row.aiAnswer.isNullOrBlank()) {
+                                Text(
+                                    "AI 解答：${row.aiAnswer}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                        }
+                        TextButton(onClick = { onResolveDoubt(row.id, !row.resolved) }) {
+                            Text(if (row.resolved) "恢复" else "已弄懂")
+                        }
                     }
                 }
             }

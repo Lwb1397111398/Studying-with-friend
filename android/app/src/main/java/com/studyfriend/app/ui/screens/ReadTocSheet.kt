@@ -19,7 +19,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -39,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.studyfriend.app.data.db.BookmarkWithChapter
@@ -68,6 +71,8 @@ internal fun ReadTocSheet(
     onDismiss: () -> Unit,
     onOpenSearch: (() -> Unit)? = null,
     onOpenBookDetail: (() -> Unit)? = null,
+    onResolveDoubt: (id: Long, resolved: Boolean) -> Unit = { _, _ -> },
+    onOpenBatchDoubts: () -> Unit = {},
 ) {
     // 下半区视图：0=书签，1=批注，2=存疑（第七波待弄懂清单）
     var memoTab by rememberSaveable { mutableStateOf(0) }
@@ -88,6 +93,8 @@ internal fun ReadTocSheet(
             onDismiss = onDismiss,
             onOpenSearch = onOpenSearch,
             onOpenBookDetail = onOpenBookDetail,
+            onResolveDoubt = onResolveDoubt,
+            onOpenBatchDoubts = onOpenBatchDoubts,
         )
     }
 }
@@ -113,9 +120,13 @@ internal fun ReadTocSheetContent(
     onOpenSearch: (() -> Unit)? = null,
     onOpenBookDetail: (() -> Unit)? = null,
     isSidePanel: Boolean = false,
+    onResolveDoubt: (id: Long, resolved: Boolean) -> Unit = { _, _ -> },
+    onOpenBatchDoubts: () -> Unit = {},
 ) {
     val noteMemos = memos.filter { it.memo.kind != ParaMemoEntity.KIND_DOUBT }
     val doubtMemos = memos.filter { it.memo.kind == ParaMemoEntity.KIND_DOUBT }
+        .sortedWith(compareBy<ParaMemoWithChapter> { it.memo.resolved }.thenByDescending { it.memo.createdAt })
+    val unresolvedDoubts = doubtMemos.count { !it.memo.resolved }
     Column(
         if (isSidePanel) Modifier.fillMaxSize() else Modifier.fillMaxWidth().navigationBarsPadding(),
     ) {
@@ -254,7 +265,7 @@ internal fun ReadTocSheetContent(
                 FilterChip(
                     selected = memoTab == 2,
                     onClick = { onTabChange(2) },
-                    label = { Text("存疑 ${doubtMemos.size}") },
+                    label = { Text("存疑 $unresolvedDoubts") },
                 )
             }
             if (memoTab == 0) {
@@ -319,9 +330,24 @@ internal fun ReadTocSheetContent(
             } else {
                 // 批注（memoTab==1）与存疑（memoTab==2，第七波待弄懂清单）共用列表骨架
                 val tabList = if (memoTab == 2) doubtMemos else noteMemos
+                if (memoTab == 2 && unresolvedDoubts > 0) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenBatchDoubts,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("一键集中问 AI ($unresolvedDoubts)")
+                        }
+                    }
+                }
                 if (tabList.isEmpty()) {
                     Text(
-                        if (memoTab == 2) "还没有存疑。读到没弄懂的句子，长按选中点「记一笔」再勾「存疑」，攒起来之后集中问搭子。"
+                        if (memoTab == 2) "还没有存疑。读到没弄懂的句子，长按选中点「记一笔」再勾「存疑」，可写下疑问攒起来集中问搭子。"
                         else "还没有批注。读到有想法的段落，长按选中文字点「记一笔」。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -343,16 +369,44 @@ internal fun ReadTocSheetContent(
                             ) {
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        m.chapterTitle,
+                                        if (memoTab == 2 && m.memo.resolved) "${m.chapterTitle} · 已弄懂" else m.chapterTitle,
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = if (memoTab == 2 && m.memo.resolved) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
                                     )
+                                    val displayLine = if (m.memo.quote.isNotBlank()) {
+                                        when {
+                                            memoTab == 2 && m.memo.text.isNotBlank() -> "「${m.memo.quote}」\n疑问：${m.memo.text}"
+                                            else -> "「${m.memo.quote}」${m.memo.text}"
+                                        }
+                                    } else {
+                                        m.memo.text
+                                    }
                                     Text(
-                                        if (m.memo.quote.isNotBlank()) "「${m.memo.quote}」${m.memo.text}" else m.memo.text,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
+                                        displayLine,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            textDecoration = if (memoTab == 2 && m.memo.resolved) TextDecoration.LineThrough else null,
+                                        ),
+                                        maxLines = 3,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (memoTab == 2 && !m.memo.aiAnswer.isNullOrBlank()) {
+                                        Text(
+                                            "AI 解答：${m.memo.aiAnswer}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (memoTab == 2) {
+                                    IconButton(onClick = { onResolveDoubt(m.memo.id, !m.memo.resolved) }) {
+                                        Icon(
+                                            if (m.memo.resolved) Icons.Filled.Refresh else Icons.Filled.Check,
+                                            contentDescription = if (m.memo.resolved) "恢复待解答" else "标为已弄懂",
+                                            tint = if (m.memo.resolved) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.secondary,
+                                        )
+                                    }
                                 }
                                 IconButton(onClick = { onDeleteMemo(m) }) {
                                     Icon(

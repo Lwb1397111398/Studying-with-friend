@@ -333,4 +333,80 @@ class BackupManagerTest {
             }
         }
     }
+
+    @Test
+    fun restoreRoundtrip_preservesV15FieldsAndNewTables() = runBlocking {
+        val db = db()
+        try {
+            val bId = db.bookDao().insert(
+                book("高等数学").copy(subject = com.studyfriend.app.data.db.DbValues.SUBJECT_STEM),
+            )
+            val chId = db.chapterDao().insertAll(listOf(chapter(bId, 0, "极限")))[0]
+            val pId = db.paragraphDao().insertAll(listOf(paragraph(chId, 0, "ε-δ 定义")))[0]
+            db.paraMemoDao().insert(
+                ParaMemoEntity(
+                    bookId = bId, chapterId = chId, paraId = pId, paraIdx = 0,
+                    quote = "ε-δ", text = "δ 怎么依赖 ε？", createdAt = 100L,
+                    kind = ParaMemoEntity.KIND_DOUBT, resolved = true, resolvedAt = 200L,
+                    aiAnswer = "先给定 ε 再找 δ",
+                ),
+            )
+            db.qaHistoryDao().insert(
+                com.studyfriend.app.data.db.QaHistoryEntity(
+                    bookId = bId, chapterId = chId, chapterTitle = "极限",
+                    question = "为什么这样选？", answer = "缩放需要", createdAt = 300L,
+                    quote = "ε-δ", myGuess = "猜是为了放缩",
+                ),
+            )
+            db.reviewItemDao().insertAll(
+                listOf(
+                    ReviewItemEntity(
+                        bookId = bId, chapterId = chId, title = "错题 #1",
+                        intervalIdx = 1, dueAt = 400L,
+                        itemType = com.studyfriend.app.data.db.DbValues.ITEM_WRONG,
+                        refKey = "wrong:0",
+                    ),
+                ),
+            )
+            db.recallRecordDao().insert(
+                com.studyfriend.app.data.db.RecallRecordEntity(
+                    bookId = bId, chapterId = chId, recallText = "任意正数 ε 存在 δ",
+                    score = 92, grade = com.studyfriend.app.data.db.DbValues.RECALL_GOOD,
+                    coveredJson = "[\"存在性\"]", missedJson = "[]", feedback = "清晰", createdAt = 500L,
+                ),
+            )
+            db.aiUsageDao().insert(
+                com.studyfriend.app.data.db.AiUsageEntity(
+                    profileId = "p1", profileName = "主力", model = "m", source = "随手问",
+                    promptTokens = 50, completionTokens = 20, totalTokens = 70, costCny = 0.002, createdAt = 600L,
+                ),
+            )
+
+            val m = BackupManager(db)
+            val bytes = exportBytes(m)
+            val peek = m.peek(ByteArrayInputStream(bytes))
+            assertEquals(1, peek.recallRecords)
+            assertEquals(1, peek.aiUsageLogs)
+
+            db.bookDao().delete(db.bookDao().get(bId)!!)
+            db.aiUsageDao().clearAll()
+
+            val restored = m.restoreFrom(ByteArrayInputStream(bytes))
+            assertEquals(1, restored.recallRecords)
+            assertEquals(1, restored.aiUsageLogs)
+            assertEquals(com.studyfriend.app.data.db.DbValues.SUBJECT_STEM, db.bookDao().get(bId)!!.subject)
+            val memo = db.backupDao().allParaMemos().single()
+            assertTrue(memo.resolved)
+            assertEquals(200L, memo.resolvedAt)
+            assertEquals("先给定 ε 再找 δ", memo.aiAnswer)
+            val qa = db.backupDao().allQaHistory().single()
+            assertEquals("ε-δ", qa.quote)
+            assertEquals("猜是为了放缩", qa.myGuess)
+            assertEquals("wrong:0", db.backupDao().allReviewItems().single().refKey)
+            assertEquals(92, db.recallRecordDao().allOnce().single().score)
+            assertEquals(70, db.aiUsageDao().allOnce().single().totalTokens)
+        } finally {
+            db.close()
+        }
+    }
 }

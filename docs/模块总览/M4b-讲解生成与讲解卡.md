@@ -19,6 +19,14 @@
 | 讲解卡 | NoteCard 渲染在锚段 ParaRow 之下：标题+大白话+打个比方+要点列表+记忆钩子（primary 色）；生成中本章 Running 时全部未成卡单元统一"搭子正在讲这一段…"占位；只认 promptVersion 匹配且 friendly 非空的行；**P1-③ 引用溯源**：onJumpPara 非空时 friendly 里的〔p编号〕渲染成可点胶囊「段N」（foundation InlineTextContent），点击滚动到对应段 |
 | 结构化错误 | 无 Key → Failed.keyIssue=true（UI 引导去设置）；占用拒绝 → Failed("另一项 AI 任务进行中") |
 
+## 入口文件
+
+- `android/app/src/main/java/com/studyfriend/app/data/study/NotePlanner.kt`、`NoteModels.kt`、`NoteRunner.kt`、`ReNote.kt`
+- `android/app/src/main/java/com/studyfriend/app/ui/components/AiStreamBlock.kt`
+- `android/app/src/main/java/com/studyfriend/app/ui/screens/ReNoteSheet.kt`
+- `android/app/src/main/assets/prompts/explain_note.txt`、`explain_note_humanities.txt`、`explain_note_stem.txt`、`renote.txt`
+- `android/app/src/test/java/com/studyfriend/app/data/study/NotePlannerTest.kt`、`PromptAndPlannerCalibrationTest.kt`、`android/app/src/test/java/com/studyfriend/app/ui/AiStreamBlockTest.kt`
+
 ## 关键文件
 
 ```
@@ -87,5 +95,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-11 · 讲解单元并发改为跟随设置（`AiConcurrency`，1..10，默认 3；旧版硬编码 2 路）：许可只包住单次请求（退避在许可外），全书分析把同一许可池传给粗读/讲解/总结三个 Planner 共用，两层并发不会放大成 N×N；`NotePlannerTest` 补 `concurrencyFollowsSetting`（4 单元 × 4 路峰值 =4、调回 1 峰值 =1）。
-2026-12-11 · 第 2 期抽取流式与思考折叠共用组件并支持平板侧栏复用：新增 `ui/components/AiStreamBlock.kt` 统一随手问与换个讲法的 100ms 节流流式、思考折叠及错误重试状态机；抽取 `QuickQaContent`/`ReNoteContent` 同步供 `ModalBottomSheet` 与平板伴读侧栏复用，并补 `AiStreamBlockTest`（3 例）。
+2026-12-11 · 第 3 期 Prompt 纠偏与单单元缓存隔离：消除 `explain_note.txt` 「不重复解释已列术语」的自相矛盾禁令并补齐社科/理工模板；`NotePlanner.noteVersion` 改按每单元批注 `unitMemoVersion` 哈希判定，增改一条批注仅重算所属单元而不雪崩整章缓存。

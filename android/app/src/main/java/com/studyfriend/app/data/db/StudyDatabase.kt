@@ -22,8 +22,11 @@ import androidx.room.RoomDatabase
         ParaMemoEntity::class,
         ReadingStatEntity::class,
         ReviewLogEntity::class,
+        RecallRecordEntity::class,
+        AiUsageEntity::class,
+        SearchFtsEntity::class,
     ],
-    version = 14,
+    version = 15,
     exportSchema = true,
 )
 abstract class StudyDatabase : RoomDatabase() {
@@ -42,6 +45,10 @@ abstract class StudyDatabase : RoomDatabase() {
     abstract fun paraMemoDao(): ParaMemoDao
     abstract fun readingStatDao(): ReadingStatDao
     abstract fun reviewLogDao(): ReviewLogDao
+    abstract fun recallRecordDao(): RecallRecordDao
+    abstract fun aiUsageDao(): AiUsageDao
+    abstract fun searchFtsDao(): SearchFtsDao
+    abstract fun studyLoopDao(): StudyLoopDao
     abstract fun backupDao(): BackupDao
 
     companion object {
