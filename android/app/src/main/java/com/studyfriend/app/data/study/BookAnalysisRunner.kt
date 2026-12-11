@@ -2,15 +2,20 @@ package com.studyfriend.app.data.study
 
 import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** 全书一键分析运行状态（同 AiTaskRunner 家族五态；Running 携带当前章/阶段/子进度） */
 sealed interface BookAnalysisState {
@@ -19,7 +24,10 @@ sealed interface BookAnalysisState {
     /** 排队等待中：前面有别的 AI 任务在跑 */
     data class Queued(val bookId: Long) : BookAnalysisState
 
-    /** doneChapters 从 0 计（当前章还没跑完）；phase=粗读/讲解；subDone/subTotal=块/单元进度 */
+    /**
+     * doneChapters 从 0 计（当前章还没跑完）；phase=粗读/讲解/总结；subDone/subTotal=块/单元进度；
+     * activeChapters=当前在途章数（并行 >1 时 UI 不展示单章明细，改展示并行概览）。
+     */
     data class Running(
         val bookId: Long,
         val doneChapters: Int,
@@ -28,6 +36,7 @@ sealed interface BookAnalysisState {
         val phase: String,
         val subDone: Int,
         val subTotal: Int,
+        val activeChapters: Int = 1,
     ) : BookAnalysisState
 
     data class Succeeded(val bookId: Long, val message: String) : BookAnalysisState
@@ -37,10 +46,17 @@ sealed interface BookAnalysisState {
 
 /**
  * 一键分析全书（阅读体验轮 2026-11-21）：按 [BookAnalysisScope] 挑出正文章，逐章
- * 「粗读 → 讲解 → 总结」串行推进，收尾生成全书总览——每步完成即落库。中断/停止后
+ * 「粗读 → 讲解 → 总结」推进，收尾生成全书总览——每步完成即落库。中断/停止后
  * 重新一键分析，已分析章走空转保护与讲解/总结缓存零调用跳过，天然断点续跑（老板
  * 诉求「自动一次弄完全书」2026-11-28：总结与总览并入）。经 AiGate 与粗读/讲解/
  * 总结/总览互斥。复用各 Planner（不经过各 Runner 的单章状态机，避免状态打架）。
+ *
+ * 并发（2026-12-11 老板诉求「能并发的按最大并发来」）：章与章互不依赖（各章的粗读→
+ * 讲解→总结自成闭环，只有收尾的全书总览要等全部章），所以章级并行 + 章内单元级并行，
+ * 两层**共用同一个 [AiConcurrency] 许可池**——在途 AI 请求总量 = 设置页「AI 最大并发」，
+ * 不会因两层各自限流放大成 N×N。章内顺序（粗读→讲解→总结）与全书总览的串行位置不变；
+ * 把并发调到 1 即退回旧的全串联行为。任一章中断即停发新章、在途章跑完落库，
+ * 结果行报最小失败章（与串行口径一致）。
  */
 class BookAnalysisRunner(
     private val db: StudyDatabase,
@@ -92,32 +108,69 @@ class BookAnalysisRunner(
         if (plan.targets.isEmpty()) {
             return BookAnalysisState.Succeeded(bookId, "没有识别出正文章节（全部是开篇/目录/后置件），无需分析")
         }
-        val roughPlanner = RoughReadPlanner(db, context, settings, chatJsonFn)
-        val notePlanner = NotePlanner(db, context, settings, chatTextFn)
-        val summaryPlanner = SummaryPlanner(db, context, settings, chatTextFn)
-        var doneChapters = 0
-        for (ti in plan.targets) {
-            currentCoroutineContext().ensureActive()
-            val chapter = chapters[ti]
-            // 逐章三件套走共享实现（ChapterAnalysisRunner 同源，2026-11-29 一章到底）：
-            // 粗读/总结 PlannerException 已在共享函数内吞掉记 skipNotes（空讲解单元零调用、
-            // 总结缓存判定），中断消息透出即整书中断
-            val outcome = runChapterSteps(
-                roughPlanner, notePlanner, summaryPlanner, db, chapter.id,
-            ) { phase, d, t, _ ->
-                setState(
-                    BookAnalysisState.Running(
-                        bookId, doneChapters, plan.targetCount, chapter.title, phase, d, t,
-                    ),
-                )
+        // 并发闸：章级并行与章内单元级并行共用一个许可池 —— 在途请求总量恒 ≤ 设置值
+        val aiGate = AiConcurrency(settings.aiMaxConcurrency())
+        val lanes = minOf(aiGate.max, plan.targets.size)
+        val roughPlanner = RoughReadPlanner(db, context, settings, chatJsonFn, aiGate)
+        val notePlanner = NotePlanner(db, context, settings, chatTextFn, aiGate)
+        val summaryPlanner = SummaryPlanner(db, context, settings, chatTextFn, aiGate)
+
+        val doneChapters = AtomicInteger(0)
+        val activeChapters = AtomicInteger(0)
+        val interrupt = AtomicReference<ChapterInterrupt?>(null)
+        val nextIdx = AtomicInteger(0)
+        // 子协程抛的 CancellationException 不会自己冒泡（coroutineScope 视之为该子协程自身取消）：
+        // 接住再转抛，保证停止后不会往下走到总览/成功终态
+        val cancelRef = AtomicReference<CancellationException?>(null)
+        // 共享游标 worker 池：谁空闲谁领下一章；章数少于并发数时不空转
+        coroutineScope {
+            repeat(lanes) {
+                launch {
+                    while (interrupt.get() == null) {
+                        val ti = nextIdx.getAndIncrement()
+                        if (ti >= plan.targets.size) return@launch
+                        currentCoroutineContext().ensureActive()
+                        val chapter = chapters[plan.targets[ti]]
+                        activeChapters.incrementAndGet()
+                        try {
+                            // 逐章三件套走共享实现（ChapterAnalysisRunner 同源，2026-11-29 一章到底）：
+                            // 粗读/总结 PlannerException 已在共享函数内吞掉记 skipNotes（空讲解单元零调用、
+                            // 总结缓存判定），中断消息透出即整书中断
+                            val outcome = runChapterSteps(
+                                roughPlanner, notePlanner, summaryPlanner, db, chapter.id,
+                            ) { phase, d, t, _ ->
+                                setState(
+                                    BookAnalysisState.Running(
+                                        bookId, doneChapters.get(), plan.targetCount, chapter.title,
+                                        phase, d, t, activeChapters.get(),
+                                    ),
+                                )
+                            }
+                            if (outcome.interruptedMessage != null) {
+                                // 中断点取最小失败章（并行下不按完成先后报），其余章不再领新任务
+                                val info = ChapterInterrupt(ti + 1, chapter.title, outcome.interruptedMessage)
+                                interrupt.updateAndGet { cur -> if (cur == null || info.index < cur.index) info else cur }
+                            } else {
+                                doneChapters.incrementAndGet()
+                            }
+                        } catch (e: CancellationException) {
+                            cancelRef.compareAndSet(null, e)
+                            throw e
+                        } finally {
+                            activeChapters.decrementAndGet()
+                        }
+                    }
+                }
             }
-            if (outcome.interruptedMessage != null) {
-                return BookAnalysisState.Interrupted(
-                    bookId,
-                    "分析到「${chapter.title}」${outcome.interruptedMessage}",
-                )
-            }
-            doneChapters++
+        }
+        // 子协程吞下的取消在这里补抛（真取消时上面 coroutineScope 已抛，到不了这行）
+        cancelRef.get()?.let { throw it }
+        val stopped = interrupt.get()
+        if (stopped != null) {
+            return BookAnalysisState.Interrupted(
+                bookId,
+                "分析到「${stopped.title}」${stopped.message}",
+            )
         }
         // 收尾：全书总览（最后一步，best-effort）——已是当前版本零调用跳过；失败不推翻
         // 整书成果，人话写进结果行（总览页也可随时单独重新生成）
@@ -144,7 +197,10 @@ class BookAnalysisRunner(
         }
         return BookAnalysisState.Succeeded(
             bookId,
-            "全书分析完成：$doneChapters 章（跳过 ${plan.skippedCount} 章开篇/目录/后置件）；$overviewNote",
+            "全书分析完成：${doneChapters.get()} 章（跳过 ${plan.skippedCount} 章开篇/目录/后置件）；$overviewNote",
         )
     }
+
+    /** 并行执行的章中断记录：index 取最小失败章序（1-based），reason 与之绑定同一次失败 */
+    private data class ChapterInterrupt(val index: Int, val title: String, val message: String)
 }

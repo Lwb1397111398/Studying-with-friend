@@ -6,6 +6,7 @@ import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiClient
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiMessage
 import com.studyfriend.app.data.ai.AiBudgets
 import com.studyfriend.app.data.ai.ChatRequest
@@ -50,6 +51,8 @@ class SummaryPlanner(
     private val context: Context,
     private val settings: SettingsRepository,
     private val chatTextFn: ChatTextFn,
+    /** 共享并发闸：null = 本次运行单独按设置建一个（单章总结路径）；全书并行时它与粗读/讲解共用 */
+    private val gate: AiConcurrency? = null,
 ) {
 
     suspend fun run(
@@ -60,6 +63,8 @@ class SummaryPlanner(
         // 主力角色档案（2026-11-15 多模型轮）：总结出题质量要求高，固定走主力
         val llm = settings.resolveLlm(LlmRole.MAIN)
             ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
+        // 并发闸：全书分析由外层传入共享池，单章路径按设置现建——总结也是「在途请求」之一
+        val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
         // OPT-C C4：TOC 段不进总结包（章节要点/讲解卡/题目都不含目录条目）
         // OPT-E：脚注段同样跳过（页面引注不属于章节正文）
         // KIT：图描述行跳过（〔图：…〕是给读者翻图的提示，不是正文）
@@ -107,12 +112,15 @@ class SummaryPlanner(
             // 按 STREAM_FLUSH_MS 节流发射，成功/失败态紧随其后无需尾部补刷
             val raw = StringBuilder()
             var lastFlush = 0L
-            val got = chatTextFn(summaryRequest(llm, systemPrompt, userJson)) { delta ->
-                raw.append(delta)
-                val now = System.currentTimeMillis()
-                if (now - lastFlush >= STREAM_FLUSH_MS) {
-                    lastFlush = now
-                    onDelta(raw.toString())
+            // 许可只包住这一次请求（含解析失败重试的单次调用），落库与解析不占名额
+            val got = aiGate.withSlot {
+                chatTextFn(summaryRequest(llm, systemPrompt, userJson)) { delta ->
+                    raw.append(delta)
+                    val now = System.currentTimeMillis()
+                    if (now - lastFlush >= STREAM_FLUSH_MS) {
+                        lastFlush = now
+                        onDelta(raw.toString())
+                    }
                 }
             }
             bundle = TaggedBundleParser.parse(got)

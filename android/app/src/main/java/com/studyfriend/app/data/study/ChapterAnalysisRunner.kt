@@ -2,6 +2,7 @@ package com.studyfriend.app.data.study
 
 import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
@@ -159,10 +160,12 @@ class ChapterAnalysisRunner(
         } catch (e: CancellationException) {
             throw e
         } ?: return ChapterAnalysisState.Succeeded(chapterId, "找不到这一章")
+        // 单章也有可并发的地方（章内讲解单元、粗读块）：按设置页「AI 最大并发」建同一个许可池
+        val aiGate = AiConcurrency(settings.aiMaxConcurrency())
         val outcome = runChapterSteps(
-            RoughReadPlanner(db, context, settings, chatJsonFn),
-            NotePlanner(db, context, settings, chatTextFn),
-            SummaryPlanner(db, context, settings, chatTextFn),
+            RoughReadPlanner(db, context, settings, chatJsonFn, aiGate),
+            NotePlanner(db, context, settings, chatTextFn, aiGate),
+            SummaryPlanner(db, context, settings, chatTextFn, aiGate),
             db,
             chapterId,
         ) { phase, d, t, skipped ->

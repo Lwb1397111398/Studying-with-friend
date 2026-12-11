@@ -5,6 +5,7 @@ import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiClient
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiException
 import com.studyfriend.app.data.ai.AiMessage
 import com.studyfriend.app.data.ai.AiBudgets
@@ -16,12 +17,18 @@ import com.studyfriend.app.data.db.ParagraphEntity
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 /** M4a 注入点：生产引用 AiClient.chatJson，测试传假实现（计划 M4a §4 可测性决策）。
@@ -91,13 +98,19 @@ object KeyTermsCodec {
 /**
  * 粗读流水线（计划 M4a §2）：分块 → 逐块 chatJson（块级重试、401/403/404 直断）→
  * PlanParser 容错 → 块完成即落库（断点）→ 归并（失败降级，但非 force 且旧值存在绝不覆盖）。
- * 串行执行，全部 IO 在 Dispatchers.IO。
+ *
+ * 块级 N 路并发（N = 设置页「AI 最大并发」，1 = 全串联）：块之间段落集合互不重叠、各自
+ * 独立落库，串行是纯吞吐损失。任一块失败即停发新块、在途块跑完正常落库，中断点取最小
+ * 失败块序号（与串行口径一致）。归并必须等全部块完成，所以永远是最后一步。
+ * 全部 IO 在 Dispatchers.IO。
  */
 class RoughReadPlanner(
     private val db: StudyDatabase,
     private val context: Context,
     private val settings: SettingsRepository,
     private val chatJsonFn: ChatJsonFn,
+    /** 共享并发闸：null = 本次运行单独按设置建一个（单章粗读/一章到底路径） */
+    private val gate: AiConcurrency? = null,
 ) {
 
     suspend fun run(
@@ -121,6 +134,8 @@ class RoughReadPlanner(
         val mainLlm = settings.resolveLlm(LlmRole.MAIN)
             ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
         val noteLlm = settings.resolveLlm(LlmRole.NOTE) ?: mainLlm
+        // 并发闸：全书分析由外层传入共享池；单章路径按设置现建（默认 3，1 = 全串联）
+        val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
         val systemPrompt = PromptLoader.load(context, PROMPT_ROUGH)
         val blocks = RoughReadChunks.split(paragraphs)
         val chapterChars = paragraphs.sumOf { it.text.length }.coerceAtLeast(1)
@@ -142,10 +157,16 @@ class RoughReadPlanner(
 
         val blockGists = arrayOfNulls<String>(blocks.size)
         val blockTerms = Array(blocks.size) { emptyList<KeyTermsCodec.TermPlain>() }
-        var done = 0
-        var skipped = 0 // 续跑跳过的已完成块数（断点续跑证据，UI 显示「续跑」用）
-        var interruptedAt: Int? = null
-        var interruptedReason: String? = null
+        // 计数与中断点走原子变量：块级多 lane 并发写（与 NotePlanner 的单元池同构）
+        val doneCount = AtomicInteger(0)
+        val skippedCount = AtomicInteger(0) // 续跑跳过的已完成块数（断点续跑证据，UI 显示「续跑」用）
+        val interrupt = AtomicReference<BlockInterrupt?>(null)
+        val nextIdx = AtomicInteger(0)
+        // 子协程里抛出的 CancellationException 不会自己冒泡（coroutineScope 视之为该子协程的
+        // 自身取消）——手工接住再转抛，保持「取消一路传到 Runner」的旧语义
+        val cancelRef = AtomicReference<CancellationException?>(null)
+        // 进度回调串行化：多 lane 同时上报时回调进到 UI 的顺序稳定、收集端不用自己加锁
+        val progressLock = Mutex()
 
         var markedReading = false
         if (!mergeOnly) {
@@ -153,50 +174,73 @@ class RoughReadPlanner(
                 db.chapterDao().updateReadState(chapterId, "READING")
                 markedReading = true
             }
-
+            // 共享游标 worker 池：谁空谁领下一块，块数少于并发数时不会空转
             try {
-                for ((bi, block) in blocks.withIndex()) {
-                    coroutineContext.ensureActive()
-                    val allMarked = block.paragraphs.all { it.aiAction != AiAction.NONE.name }
-                    if (!force && allMarked) {
-                        done++
-                        skipped++
-                        onProgress(done, blocks.size, skipped)
-                        continue
-                    }
-                    try {
-                        val outcome = runBlockWithRetry(block, bi, systemPrompt, blocks.size, chapterChars, noteLlm)
-                        coroutineContext.ensureActive() // 重试间隙取消：立即退出，已完成块保留
-                        applyDecisions(block, outcome.decisions)
-                        blockGists[bi] = outcome.plan.gist.take(200)
-                        blockTerms[bi] = outcome.plan.keyTerms.take(10)
-                            .map { KeyTermsCodec.TermPlain(it.term.take(30), it.plain.take(60)) }
-                        done++
-                        onProgress(done, blocks.size, skipped)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        interruptedAt = bi + 1 // 中断于第 N 块；已完成块已落库
-                        interruptedReason = e.message ?: (e::class.simpleName ?: "未知错误")
-                        break
+                coroutineScope {
+                    repeat(minOf(aiGate.max, blocks.size)) {
+                        launch {
+                            while (interrupt.get() == null) {
+                                val bi = nextIdx.getAndIncrement()
+                                if (bi >= blocks.size) return@launch
+                                coroutineContext.ensureActive()
+                                val block = blocks[bi]
+                                // 断点续跑：全块已标注且非 force → 零调用跳过
+                                if (!force && block.paragraphs.all { it.aiAction != AiAction.NONE.name }) {
+                                    skippedCount.incrementAndGet()
+                                    val doneNow = doneCount.incrementAndGet()
+                                    progressLock.withLock { onProgress(doneNow, blocks.size, skippedCount.get()) }
+                                    continue
+                                }
+                                try {
+                                    val outcome = runBlockWithRetry(
+                                        block, bi, systemPrompt, blocks.size, chapterChars, noteLlm, aiGate,
+                                    )
+                                    coroutineContext.ensureActive() // 重试间隙取消：立即退出，已完成块保留
+                                    applyDecisions(block, outcome.decisions)
+                                    blockGists[bi] = outcome.plan.gist.take(200)
+                                    blockTerms[bi] = outcome.plan.keyTerms.take(10)
+                                        .map { KeyTermsCodec.TermPlain(it.term.take(30), it.plain.take(60)) }
+                                    val doneNow = doneCount.incrementAndGet()
+                                    progressLock.withLock { onProgress(doneNow, blocks.size, skippedCount.get()) }
+                                } catch (e: CancellationException) {
+                                    cancelRef.compareAndSet(null, e)
+                                    throw e
+                                } catch (e: Exception) {
+                                    // 中断点取最小失败块序号（多 lane 并发下与串行「中断于第 N 块」对齐）；
+                                    // 设上之后其他 lane 不再领新块，在途块跑完正常落库
+                                    val info = BlockInterrupt(
+                                        bi + 1,
+                                        e.message ?: (e::class.simpleName ?: "未知错误"),
+                                    )
+                                    interrupt.updateAndGet { cur ->
+                                        if (cur == null || info.atBlock < cur.atBlock) info else cur
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                // 子协程吞下的取消在这里补抛（真取消时上面 coroutineScope 已抛，到不了这行）
+                cancelRef.get()?.let { throw it }
             } catch (e: CancellationException) {
                 // 取消且零成果：回滚「在读」，不留卡死态（实景轮 2026-11-21；有成果保留进度语义）
-                rollbackReadingIfNoProgress(chapter, done, markedReading)
+                rollbackReadingIfNoProgress(chapter, doneCount.get(), markedReading)
                 throw e
             }
             // 中断且零成果（0 块完成、无 gist）：回滚「在读」→ 未读（实景轮 2026-11-21
             // 实录——429 限流首块即挂，章永远卡「在读 0/0」，粗读按钮全禁用）。有部分
             // 成果（done>0 或 gist 已有）时保留 READING：它真实反映「读到一半」的进度，
             // 重跑时空转保护仍按段落 aiAction 续跑不烧钱。
-            if (interruptedAt != null && markedReading && done == 0 && chapter.gist == null) {
+            if (interrupt.get() != null && markedReading && doneCount.get() == 0 && chapter.gist == null) {
                 db.chapterDao().updateReadState(chapterId, DbValues.READ_NOT)
             }
         } else {
-            done = blocks.size
-            onProgress(done, blocks.size, skipped)
+            doneCount.set(blocks.size)
+            onProgress(doneCount.get(), blocks.size, skippedCount.get())
         }
+        val done = doneCount.get()
+        val interruptedAt = interrupt.get()?.atBlock
+        val interruptedReason = interrupt.get()?.reason
 
         var degraded = false
         var keptOld = false
@@ -206,7 +250,7 @@ class RoughReadPlanner(
                 saveOverview(chapter, blockGists[0]!!, blockTerms[0])
             } else {
                 // 多块归并；或单块 mergeOnly（blockGists 空，走库标注重建要点后归并）
-                val merge = mergeOverview(chapter, blocks, blockGists, blockTerms, mainLlm, keepOldIfFail = !force)
+                val merge = mergeOverview(chapter, blocks, blockGists, blockTerms, mainLlm, keepOldIfFail = !force, aiGate = aiGate)
                 degraded = merge.degraded
                 keptOld = merge.keptOld
             }
@@ -246,6 +290,9 @@ class RoughReadPlanner(
 
     private class BlockOutcome(val plan: RoughReadPlan, val decisions: Map<Int, Decision>)
 
+    /** 并发执行的中断记录：atBlock 取最小失败块序号（1-based），reason 与之绑定同一次失败 */
+    private data class BlockInterrupt(val atBlock: Int, val reason: String)
+
     private suspend fun runBlockWithRetry(
         block: RoughReadBlock,
         blockIndex: Int,
@@ -253,11 +300,15 @@ class RoughReadPlanner(
         blockTotal: Int,
         chapterChars: Int,
         noteLlm: ResolvedLlm,
+        aiGate: AiConcurrency,
     ): BlockOutcome {
         var lastError: Exception? = null
         repeat(ATTEMPTS) { attempt ->
             try {
-                return runBlockOnce(block, blockIndex, systemPrompt, blockTotal, chapterChars, noteLlm)
+                // 只把「一次请求」放进许可：退避等待在许可外，失败不会占着名额
+                return aiGate.withSlot {
+                    runBlockOnce(block, blockIndex, systemPrompt, blockTotal, chapterChars, noteLlm)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AiException) {
@@ -342,6 +393,7 @@ class RoughReadPlanner(
         blockTerms: Array<List<KeyTermsCodec.TermPlain>>,
         mainLlm: ResolvedLlm,
         keepOldIfFail: Boolean,
+        aiGate: AiConcurrency,
     ): MergeResult {
         val contributions = blocks.mapIndexed { bi, block ->
             val gist = blockGists[bi]
@@ -361,20 +413,23 @@ class RoughReadPlanner(
         var lastError: Exception? = null
         for (attempt in 0 until ATTEMPTS) {
             try {
-                val merged = chatJsonFn(
-                    ChatRequest(
-                        baseUrl = mainLlm.baseUrl, apiKey = mainLlm.apiKey, model = mainLlm.model,
-                        source = "粗读归并",
-                        temperature = 0.2,
-                        reasoningEffort = mainLlm.reasoningEffort.takeIf { it.isNotBlank() },
-                        // 原值 800 会被推理模型的思考 token 吃光导致正文截断
-                        maxTokens = AiBudgets.OUTPUT_TOKENS_ROUGH_MIN,
-                        messages = listOf(
-                            AiMessage("user", PromptLoader.load(context, PROMPT_MERGE) + contributions.joinToString("\n")),
+                // 归并也走同一道许可：全书并行时它同样是在途请求之一
+                val merged = aiGate.withSlot {
+                    chatJsonFn(
+                        ChatRequest(
+                            baseUrl = mainLlm.baseUrl, apiKey = mainLlm.apiKey, model = mainLlm.model,
+                            source = "粗读归并",
+                            temperature = 0.2,
+                            reasoningEffort = mainLlm.reasoningEffort.takeIf { it.isNotBlank() },
+                            // 原值 800 会被推理模型的思考 token 吃光导致正文截断
+                            maxTokens = AiBudgets.OUTPUT_TOKENS_ROUGH_MIN,
+                            messages = listOf(
+                                AiMessage("user", PromptLoader.load(context, PROMPT_MERGE) + contributions.joinToString("\n")),
+                            ),
                         ),
-                    ),
-                    MergedOverview.serializer(),
-                ) { }
+                        MergedOverview.serializer(),
+                    ) { }
+                }
                 saveOverview(chapter, merged.gist.take(200), merged.keyTerms.take(10).map {
                     KeyTermsCodec.TermPlain(it.term.take(30), it.plain.take(60))
                 })

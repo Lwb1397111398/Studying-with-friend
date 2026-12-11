@@ -368,6 +368,10 @@ private fun BookAnalysisCard(
                                 if (state.phase == "总览") {
                                     // 收尾总览阶段：doneChapters 已= 总章数，「第 N+1 章」口径不适用
                                     "正在生成全书总览（要点、导图、主线一次带走）"
+                                } else if (state.activeChapters > 1) {
+                                    // 并行（2026-12-11）：多章同时在跑，单章明细会乱跳 —— 只报总进度
+                                    "并行分析 ${state.activeChapters} 章 · 已完成 " +
+                                        "${state.doneChapters}/${state.totalChapters} 章"
                                 } else if (state.subTotal > 0) {
                                     "第 ${state.doneChapters + 1}/${state.totalChapters} 章「${state.chapterTitle}」 · ${state.phase} ${state.subDone}/${state.subTotal}"
                                 } else {
@@ -390,10 +394,15 @@ private fun BookAnalysisCard(
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    // 章内子进度折算成章内小数，进度条平滑推进
+                    // 章内子进度折算成章内小数，进度条平滑推进；并行时只按完成章数推进
+                    // （单章子进度不能代表并行整体，会来回跳）
                     val frac = if (state.totalChapters > 0) {
-                        (state.doneChapters + if (state.subTotal > 0) state.subDone.toFloat() / state.subTotal else 0f) /
-                            state.totalChapters
+                        val sub = if (state.activeChapters <= 1 && state.subTotal > 0) {
+                            state.subDone.toFloat() / state.subTotal
+                        } else {
+                            0f
+                        }
+                        (state.doneChapters + sub) / state.totalChapters
                     } else {
                         0f
                     }

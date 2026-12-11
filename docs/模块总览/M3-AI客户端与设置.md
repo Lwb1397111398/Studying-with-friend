@@ -26,6 +26,7 @@
 | AI 运行日志（2026-11-28） | 设置页入口二级页（Routes.AILOG，AiLogScreen） | 老板诉求「以前完全不知道 AI 有没有运转、速度如何」——`AiLogBus` 内存态日志中枢，埋点收口在 `AiClient.chat`：begin（RPM 排队中可见）→ streaming（首字延迟/实时字数/字/秒）→ finish（完成/失败）或 cancel；`ChatRequest.source` 来源标签（粗读/段落讲解/随手问/章末总结/全书总览/AI 判卷/换个讲法/连通测试/视觉四类）由 12 处构造点传入；chatJson 降档重试落多条=真实反映打了几次请求。日志页每卡显状态徽章+统计行+流式正文（尾部截 3000 字符，点开全文），活跃时 250ms 跳动刷新；条数上限 50 裁最旧；完成时顺手写一行 DiagLog（`AiCall` 标签，导出诊断日志带每次调用耗时字数）。纯内存不落库 |
 | 思考强度（2026-11-28） | 模型页编辑弹层（温度行下） | 档案级四档 FilterChip：默认/低/中/高（`LlmProfile.reasoningEffort`，默认空=不发参数，旧档案 JSON 缺字段自动回默认）。非空时请求体带 `reasoning_effort`（OpenAI 兼容口径，中转站透传最广；不支持的端点一般忽略未知参数，报错把档案调回「默认」即可）。仅文本链路消费：粗读/粗读归并/段落讲解/章末总结/全书总览/随手问/换个讲法/AI 判卷/连通测试 9 处构造点经 `ResolvedLlm` 透传；视觉转写不传（纯提取任务+部分视觉模型拒收） |
 | 云同步（WebDAV，第 2 期） | 设置页（`SettingsScreen` 云同步卡 + 配置弹窗） | **运作流程**：用户填写服务器地址（内置「坚果云」快捷填充 `https://dav.jianguoyun.com/dav/`）、账号、应用密码与远端目录 `StudyFriend` → `SettingsRepository.saveWebDavConfig` 将密码交 `SecretStore` 加密后存 `webdav_password_enc`（`_enc` 后缀随 `BackupManager.SETTING_ENC_SUFFIX` 自动排除导出/恢复）；点击「测试连接」走 `SettingsViewModel.testWebDavConnection` 调用 `OkHttpWebDavClient.testConnection()`；点击「立即同步」先检查并按需保存改动再跑 `WebDavSyncEngine.sync()`，实时推送进度并写回 `webdav_last_sync_at`/`webdav_last_sync_summary`，失败同步记入 `DiagLog`。 |
+| AI 最大并发（2026-12-11） | 设置页「AI 最大并发」卡（步进 1..10，默认 3） | 老板诉求「能并发的地方按最大并发来，只能串行的一个个来」。存 `ai_max_concurrency`（`SettingsRepository.aiMaxConcurrency`，坏值回退 3）。`data/ai/AiConcurrency.kt` = 共享许可池（`Semaphore`），全社会把**同一个实例**传给粗读/讲解/总结三个 Planner，章级并行 × 章内单元级并行合计在途请求恒 ≤ 设置值。可并发：章与章、讲解单元、粗读块；只能串行：章内粗读→讲解→总结、收尾全书总览。许可只包住单次请求（重试退避在许可外）。1 = 全串联（旧行为）。与 `AiRateLimiter` 的每分钟 15 次是两道独立闸：并发管「同时在途」，限流管「每分钟总量」。 |
 
 ## 关键文件
 
@@ -36,6 +37,7 @@ data/SettingsRepository.kt     loadLlm/saveProfile/deleteProfile/saveAssign/reso
 data/ai/AiClient.kt            SSE 客户端 + listModels/normalizeModelsUrl（查找模型底层）
 data/ai/AiLogBus.kt            （新）AI 运行日志中枢：begin/streaming/delta/finish/cancel + snapshots StateFlow
 data/ai/AiRateLimiter.kt       全局 RPM 限流（2026-11-22 第九波）
+data/ai/AiConcurrency.kt       全局 AI 并发闸（2026-12-11）：共享 Semaphore 许可池，1..10，默认 3
 data/ai/SecretCrypto.kt        AES/GCM 协议（纯 JVM object）
 data/ai/SecretStore.kt         接口 + KeyStoreSecretStore + FakeSecretStore（测试）
 ui/screens/ModelsViewModel.kt  （重写）档案列表/编辑弹层状态机（ProfileEditor）/指派/查找/测试连接/OCR

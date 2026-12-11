@@ -33,9 +33,10 @@ class NotePlannerTest {
     ).allowMainThreadQueries().build()
 
     /** 讲解假 chat：按调用序返回标签文本（v2 格式）或抛错。
-     *  计数与请求记录须线程安全——单元 2 路并发后两条 lane 会真正同时调用 */
+     *  计数与请求记录须线程安全——单元多路并发后多条 lane 会真正同时调用；
+     *  onNote 用 suspend 类型：并发用例要在假实现里挂 delay 才能观察到真重叠 */
     private class FakeChat : ChatTextFn {
-        var onNote: (callIndex: Int, req: ChatRequest) -> String = { _, _ ->
+        var onNote: suspend (callIndex: Int, req: ChatRequest) -> String = { _, _ ->
             throw AiException("意外的讲解调用")
         }
         private val calls = java.util.concurrent.atomic.AtomicInteger(0)
@@ -406,8 +407,7 @@ class NotePlannerTest {
     }
 
     @Test
-    fun groupUnit_contextNextUsesParagraphAfterGroupEnd() = runBlocking {
-        val db = db()
+    fun groupUnit_contextNextUsesParagraphAfterGroupEnd() = runBlocking {        val db = db()
         val ch = seed(
             db,
             listOf(
@@ -424,6 +424,41 @@ class NotePlannerTest {
         val userMsg = fake.requests.single().messages.last { it.role == "user" }.content
         assertTrue("GROUP 单元 context_next 应取组末后一段正文3，实际：$userMsg", userMsg.contains("\"context_next\":\"正文3"))
         assertFalse("GROUP 单元 context_next 不得错取组内第二段正文2", userMsg.contains("\"context_next\":\"正文2"))
+        db.close()
+    }
+
+    // ---------- 13. 并发数跟设置走（2026-12-11 老板「最大并发可调」）----------
+
+    @Test
+    fun concurrencyFollowsSetting() = runBlocking {
+        val db = db()
+        val fake = FakeChat()
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val peak = java.util.concurrent.atomic.AtomicInteger(0)
+        fake.onNote = { _, _ ->
+            val now = inFlight.incrementAndGet()
+            peak.updateAndGet { m -> maxOf(m, now) }
+            try {
+                kotlinx.coroutines.delay(120) // 挂一下让多路真叠在一起：串行实现下峰值只可能是 1
+                noteTagged()
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+        settings(db).saveAiMaxConcurrency(4)
+        val ch = seed(db, (0 until 4).map { Triple(it, "EXPLAIN", null) })
+
+        val outcome = planner(db, fake).run(ch)
+
+        assertEquals(4, outcome.generated)
+        assertEquals("4 个单元 × 最大并发 4 → 峰值应 4 路同时在途", 4, peak.get())
+
+        // 调回 1：全串联（旧行为），峰值在途只能是 1
+        settings(db).saveAiMaxConcurrency(1)
+        peak.set(0)
+        val serial = planner(db, fake).run(ch, force = true)
+        assertEquals(4, serial.generated)
+        assertEquals("最大并发 1 = 全串联", 1, peak.get())
         db.close()
     }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiException
 import com.studyfriend.app.data.ai.AiMessage
 import com.studyfriend.app.data.ai.AiBudgets
@@ -41,14 +42,18 @@ class NoteOutcome(
 /**
  * 段落讲解批量流水线（计划 M4b §2.4；v2 输出改标签文本）：枚举 → 孤儿清理 → 缓存判定 →
  * 逐单元 chat 文本流（单元级重试、401/403/404 直断）→ 标签解析 → 先删后插（同 paraIds 唯一）→
- * 即时落库断点。单元级 2 路限流并发（单元互不依赖：独立落库、独立断点，串行是纯吞吐
- * 损失）；任一单元失败即停发新任务，在途单元跑完正常落库。全部 IO 在 Dispatchers.IO。
+ * 即时落库断点。单元级 N 路限流并发（N = 设置页「AI 最大并发」，1 = 全串联；单元互不依赖：
+ * 独立落库、独立断点，串行是纯吞吐损失）；任一单元失败即停发新任务，在途单元跑完正常落库。
+ * 并发数由 [AiConcurrency] 共享许可兜底：全书分析把同一个许可池传下来，章级并行与单元级
+ * 并行合计不超上限。全部 IO 在 Dispatchers.IO。
  */
 class NotePlanner(
     private val db: StudyDatabase,
     private val context: Context,
     private val settings: SettingsRepository,
     private val chatTextFn: ChatTextFn,
+    /** 共享并发闸：null = 本次运行单独按设置建一个（单章讲解/一章到底路径） */
+    private val gate: AiConcurrency? = null,
 ) {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -64,6 +69,8 @@ class NotePlanner(
         // 讲解角色档案（2026-11-15 多模型轮）：未指派跟随主力档案；null = 档案没 Key / 没档案
         val llm = settings.resolveLlm(LlmRole.NOTE)
             ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
+        // 并发闸：全书分析由外层传入共享池，单章路径按设置现建（默认 3，1 = 全串联）
+        val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
         // 讲解详略三档（总计划 §1 目标 7）：标准档即 prompt 原文，简略/深入在 system 末尾追加指令
         val detail = settings.detailLevel()
         // 批D学情：该章读者批注进讲解输入（按单元成员段匹配）；有批注才升学情版本——
@@ -95,7 +102,7 @@ class NotePlanner(
         // 开跑前快照：缓存命中判定与生成中插库互不影响（本流水线是唯一写者）
         val notesByParaIds = db.paraNoteDao().byChapterOnce(chapterId).associateBy { it.paraIds }
 
-        // 单元级 2 路限流并发：共享游标的 worker 池，谁空闲谁领下一个单元。
+        // 单元级 N 路限流并发：共享游标的 worker 池，谁空闲谁领下一个单元。
         // 计数与中断点全走原子变量（多 lane 并发写）；失败 CAS 取最小序号做中断点，
         // 与串行语义对齐（"中断于第 N 条"），在途单元不受影响跑完落库
         val doneCount = AtomicInteger(0)
@@ -103,7 +110,7 @@ class NotePlanner(
         val interrupt = AtomicReference<UnitInterrupt?>(null)
         val nextIdx = AtomicInteger(0)
         coroutineScope {
-            repeat(CONCURRENCY) {
+            repeat(minOf(aiGate.max, units.size)) {
                 launch {
                     while (interrupt.get() == null) {
                         val i = nextIdx.getAndIncrement()
@@ -122,8 +129,8 @@ class NotePlanner(
                         }
                         try {
                             // 生成成功后才删旧插新：失败/中断时旧卡保留不丢（最终 QA P2-2）；
-                            // 删+插包事务，两 lane 并发写库时防"删了旧的新没插进"
-                            val note = runUnitWithRetry(unit, chapter, paragraphs, systemPrompt, llm, noteVer, memos)
+                            // 删+插包事务，多 lane 并发写库时防"删了旧的新没插进"
+                            val note = runUnitWithRetry(unit, chapter, paragraphs, systemPrompt, llm, noteVer, memos, aiGate)
                             db.withTransaction {
                                 db.paraNoteDao().deleteByParaIds(paraIds)
                                 db.paraNoteDao().insert(note)
@@ -165,11 +172,15 @@ class NotePlanner(
         llm: ResolvedLlm,
         noteVer: String,
         memos: List<ParaMemoEntity>,
+        aiGate: AiConcurrency,
     ): ParaNoteEntity {
         var lastError: Exception? = null
         repeat(ATTEMPTS) { attempt ->
             try {
-                return runUnitOnce(unit, chapter, paragraphs, systemPrompt, llm, noteVer, memos)
+                // 只把「一次请求」放进许可：退避等待在许可外，失败不会占着名额
+                return aiGate.withSlot {
+                    runUnitOnce(unit, chapter, paragraphs, systemPrompt, llm, noteVer, memos)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AiException) {
@@ -281,8 +292,10 @@ class NotePlanner(
 
         /** 是否当前版本的讲解卡（含档位后缀变体）——渲染/统计/总结输入侧过滤统一走这里 */
         fun isCurrentNote(version: String): Boolean =
-            version == NOTE_VERSION || version.startsWith("$NOTE_VERSION-")        /** 单元并发数：2 路——端点 rpm/tpm 紧（见 PlannerBackoff），2 路在吞吐与限流间取平衡 */
-        const val CONCURRENCY = 2
+            version == NOTE_VERSION || version.startsWith("$NOTE_VERSION-")
+
+        /** 单元并发数上限见 [AiConcurrency.MAX]（设置页「AI 最大并发」）：
+         *  旧版硬编码 2 路已改为跟随设置，1 = 全串联 */
 
         val UNRETRYABLE = setOf(401, 403, 404)
     }

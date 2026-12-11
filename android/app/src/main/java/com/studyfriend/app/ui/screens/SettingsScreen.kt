@@ -262,6 +262,49 @@ fun SettingsScreen(
                 }
             }
 
+            // AI 最大并发（2026-12-11 老板诉求）：能并发的地方（全书分析按章并行、章内讲解
+            // 单元/粗读块并行）按这个数跑；只能串行的（章内粗读→讲解→总结、收尾全书总览）
+            // 一律照旧一个个来。1 = 全串联
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("AI 最大并发", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "全书一键分析、一章到底、单章讲解里同时跑几路 AI 请求。能并发的" +
+                                "（章与章、讲解单元、粗读块）按这个数来，只能串行的（一章内" +
+                                "粗读→讲解→总结、收尾全书总览）仍一步步来。调高更快，但更" +
+                                "容易撞服务商限流（每分钟请求数另有一道全局上限）。1 = 全部" +
+                                "排队一个个跑。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = { vm.changeAiConcurrency(vm.aiConcurrency - 1) },
+                            enabled = vm.aiConcurrency > com.studyfriend.app.data.ai.AiConcurrency.MIN,
+                            modifier = Modifier.size(36.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text("−") }
+                        Text(
+                            "${vm.aiConcurrency} 路",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                        OutlinedButton(
+                            onClick = { vm.changeAiConcurrency(vm.aiConcurrency + 1) },
+                            enabled = vm.aiConcurrency < com.studyfriend.app.data.ai.AiConcurrency.MAX,
+                            modifier = Modifier.size(36.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text("+") }
+                    }
+                }
+            }
+
             // 每日阅读目标（P1-⑤）：复习统计卡的进度环与热力图色阶都以此为基准
             SectionCard {
                 Row(

@@ -38,10 +38,15 @@ class BookAnalysisRunnerTest {
         StudyDatabase::class.java,
     ).allowMainThreadQueries().build()
 
-    /** 粗读假 chat：块调用返回全 explain 计划；归并/其他目标视为意外 */
+    /** 粗读假 chat：块调用返回全 explain 计划；归并/其他目标视为意外。
+     *  delayMs>0 时块调用挂一下，用来观察章级并行是否真叠起来（peak=同时在途峰值） */
     private class FakeJson : ChatJsonFn {
-        var blockCalls = 0
+        var delayMs = 0L
+        private val blocks = java.util.concurrent.atomic.AtomicInteger(0)
+        private val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val peak = java.util.concurrent.atomic.AtomicInteger(0)
         var mergeCalls = 0
+        val blockCalls: Int get() = blocks.get()
 
         @Suppress("UNCHECKED_CAST")
         override suspend fun <T> invoke(
@@ -50,8 +55,15 @@ class BookAnalysisRunnerTest {
             onDelta: (String) -> Unit,
         ): T = when (deserializer) {
             RoughReadPlan.serializer() -> {
-                blockCalls++
-                fullPlan() as T
+                blocks.incrementAndGet()
+                val now = inFlight.incrementAndGet()
+                peak.updateAndGet { m -> maxOf(m, now) }
+                try {
+                    if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
+                    fullPlan() as T
+                } finally {
+                    inFlight.decrementAndGet()
+                }
             }
             else -> throw IllegalStateException("未预期的反序列化目标：$deserializer")
         }
@@ -113,22 +125,23 @@ class BookAnalysisRunnerTest {
             seedMainProfile("https://api.test/v1", "test-model", 0.3, "sk-test")
         }
 
-    /** 建书 + 四章（目录/第一章/第二章/参考文献），第一章每章 2 段短文（单块、无归并） */
-    private suspend fun seedBook(db: StudyDatabase): Long {
+    /** 建书 + 若干正文章（默认 2 章，每章 2 段短文 → 单块、无归并）+ 目录/参考文献章 */
+    private suspend fun seedBook(db: StudyDatabase, bodyCount: Int = 2): Long {
         val bookId = db.bookDao().insert(
             BookEntity(
                 title = "测试书", author = "佚名", sourceType = "TXT", filePath = "/tmp/t.txt",
                 status = "READY", totalChapters = 0, overviewJson = null, createdAt = 1L, updatedAt = 1L,
             ),
         )
-        val titles = listOf("目录", "第一章 总论", "第二章 物权", "参考文献")
+        val bodyTitles = listOf("第一章 总论", "第二章 物权", "第三章 合同")
+        val titles = listOf("目录") + bodyTitles.take(bodyCount) + listOf("参考文献")
         val ids = db.chapterDao().insertAll(
             titles.mapIndexed { i, t ->
                 ChapterEntity(bookId = bookId, idx = i, title = t, readState = "NOT_READ", gist = null, keyTermsJson = null)
             },
         )
-        // 给两章正文插段落；目录/参考文献章保持无段落（命中范围规则，永不进入分析）
-        for (chapterId in listOf(ids[1], ids[2])) {
+        // 给正文章插段落；目录/参考文献章保持无段落（命中范围规则，永不进入分析）
+        for (chapterId in ids.drop(1).take(bodyCount)) {
             db.paragraphDao().insertAll(
                 (0..1).map { p -> ParagraphEntity(chapterId = chapterId, idx = p, text = "正文$p " + "甲".repeat(30), role = "BODY") },
             )
@@ -284,5 +297,47 @@ class BookAnalysisRunnerTest {
         assertEquals(jsonBefore, json.blockCalls)
         assertEquals(textBefore, text.noteCalls + text.summaryCalls + text.overviewCalls)
         assertTrue(done.message.contains("全书总览已是最新"))
+    }
+
+    // ---------- 6. 章级并行（2026-12-11）：最大并发=3 时多章同时在跑且不超上限 ----------
+
+    @Test
+    fun runBook_chaptersRunInParallelPerSetting() = runBlocking {
+        val db = db()
+        val json = FakeJson().apply { delayMs = 120 } // 块调用挂一下，让章级并行真叠起来
+        val text = FakeText()
+        val settings = settingsWithKey(db).apply { saveAiMaxConcurrency(3) }
+        val bookId = seedBook(db, bodyCount = 3)
+        val r = runner(db, json, text, settings)
+
+        r.start(bookId)
+        withTimeout(30_000) { r.state.first { it is BookAnalysisState.Succeeded } }
+
+        assertTrue("三章应按最大并发一起跑（实测峰值 ${json.peak.get()}）", json.peak.get() >= 2)
+        assertTrue("在途不得超上限 3（实测峰值 ${json.peak.get()}）", json.peak.get() <= 3)
+        // 三章都真跑完：各 1 块 + 各 2 个讲解单元 + 各 1 次总结
+        assertEquals(3, json.blockCalls)
+        assertEquals(6, text.noteCalls)
+        assertEquals(3, text.summaryCalls)
+        db.close()
+    }
+
+    // ---------- 7. 最大并发=1：退回旧的全串联行为 ----------
+
+    @Test
+    fun runBook_concurrencyOneFallsBackToSerial() = runBlocking {
+        val db = db()
+        val json = FakeJson().apply { delayMs = 60 }
+        val text = FakeText()
+        val settings = settingsWithKey(db).apply { saveAiMaxConcurrency(1) }
+        val bookId = seedBook(db, bodyCount = 3)
+        val r = runner(db, json, text, settings)
+
+        r.start(bookId)
+        val done = withTimeout(30_000) { r.state.first { it is BookAnalysisState.Succeeded } } as BookAnalysisState.Succeeded
+
+        assertEquals("1 路 = 全串联，块级在途峰值只能是 1", 1, json.peak.get())
+        assertTrue(done.message.contains("完成：3 章"))
+        db.close()
     }
 }

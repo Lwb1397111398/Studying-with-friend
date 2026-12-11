@@ -3,6 +3,7 @@ package com.studyfriend.app.data.study
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiException
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.FakeSecretStore
@@ -37,15 +38,19 @@ class RoughReadPlannerTest {
     ).allowMainThreadQueries().build()
 
     private class FakeChat : ChatJsonFn {
-        var onBlock: (callIndex: Int, req: ChatRequest) -> RoughReadPlan = { _, _ ->
+        // suspend 函数类型：并发用例要在假实现里挂一个 delay 才能观察到真重叠
+        var onBlock: suspend (callIndex: Int, req: ChatRequest) -> RoughReadPlan = { _, _ ->
             throw AiException("意外的块调用")
         }
-        var onMerge: (callIndex: Int, req: ChatRequest) -> MergedOverview = { _, _ ->
+        var onMerge: suspend (callIndex: Int, req: ChatRequest) -> MergedOverview = { _, _ ->
             throw AiException("意外的归并调用")
         }
-        var blockCalls = 0
-        var mergeCalls = 0
-        val requests = mutableListOf<ChatRequest>()
+        // 计数与请求记录须线程安全——块级 N 路并发后多 lane 会真正同时调用
+        private val blocks = java.util.concurrent.atomic.AtomicInteger(0)
+        private val merges = java.util.concurrent.atomic.AtomicInteger(0)
+        val blockCalls: Int get() = blocks.get()
+        val mergeCalls: Int get() = merges.get()
+        val requests = java.util.concurrent.CopyOnWriteArrayList<ChatRequest>()
 
         @Suppress("UNCHECKED_CAST")
         override suspend fun <T> invoke(
@@ -55,20 +60,26 @@ class RoughReadPlannerTest {
         ): T {
             requests += req
             return when (deserializer) {
-                RoughReadPlan.serializer() -> onBlock(++blockCalls, req) as T
-                MergedOverview.serializer() -> onMerge(++mergeCalls, req) as T
+                RoughReadPlan.serializer() -> onBlock(blocks.incrementAndGet(), req) as T
+                MergedOverview.serializer() -> onMerge(merges.incrementAndGet(), req) as T
                 else -> throw IllegalStateException("未预期的反序列化目标：$deserializer")
             }
         }
     }
 
+    /** 并发下不能按调用序号认块（多条 lane 谁先到不确定），只能按请求内容里的段 idx 认 */
+    private fun ChatRequest.hasPara(idx: Int): Boolean =
+        messages.last().content.contains("{\"id\":$idx,")
+
     private fun settings(db: StudyDatabase) = SettingsRepository(db, FakeSecretStore())
 
-    private fun planner(db: StudyDatabase, fn: ChatJsonFn) = RoughReadPlanner(
+    /** lanes 显式给定 = 用固定并发闸（默认跟设置走，即 AiConcurrency.DEFAULT 路） */
+    private fun planner(db: StudyDatabase, fn: ChatJsonFn, lanes: Int? = null) = RoughReadPlanner(
         db = db,
         context = ApplicationProvider.getApplicationContext(),
         settings = settings(db),
         chatJsonFn = fn,
+        gate = lanes?.let { AiConcurrency(it) },
     )
 
     /** 建一章 paras 段、每段 textLen 字；返回 chapterId（先补父书，chapters 有 FK） */
@@ -102,10 +113,10 @@ class RoughReadPlannerTest {
     }
 
     // planner 内 settings 是构造传入的；为让"无 Key"用例复用，直接构造带 Key 的 Planner
-    private fun plannerWithKey(db: StudyDatabase, fn: ChatJsonFn): RoughReadPlanner =
+    private fun plannerWithKey(db: StudyDatabase, fn: ChatJsonFn, lanes: Int? = null): RoughReadPlanner =
         runBlocking {
             withKey(db)
-            planner(db, fn)
+            planner(db, fn, lanes)
         }
 
     // ---------- 1. 单块直用 gist（含 gist/terms/输入截断与占位符断言）----------
@@ -170,7 +181,8 @@ class RoughReadPlannerTest {
     fun multiBlocks_mergeRunsOnce() = runBlocking {
         val db = db()
         val fake = FakeChat()
-        fake.onBlock = { call, _ -> fullPlan(listOf(call - 1), gist = "块$call") }
+        // 按内容认块：并发下调用序号不确定，块 1 的请求含段 0、块 2 含段 1
+        fake.onBlock = { _, req -> fullPlan(listOf(if (req.hasPara(1)) 1 else 0)) }
         fake.onMerge = { _, _ -> MergedOverview(gist = "MERGED") }
         val chapterId = seedChapter(db, paras = 2, textLen = 16000) // 2 块
         val outcome = plannerWithKey(db, fake).run(chapterId)
@@ -188,7 +200,7 @@ class RoughReadPlannerTest {
     fun mergeFail_keepOldGistWhenPresentAndNotForce() = runBlocking {
         val db = db()
         val fake = FakeChat()
-        fake.onBlock = { call, _ -> fullPlan(listOf(call - 1), gist = "块$call") }
+        fake.onBlock = { _, req -> fullPlan(listOf(if (req.hasPara(1)) 1 else 0)) }
         fake.onMerge = { _, _ -> throw AiException("额度用尽") }
         val chapterId = seedChapter(db, paras = 2, textLen = 16000) // 2 块才会走归并
         db.chapterDao().updateAiGist(chapterId, "旧G", "[]")
@@ -244,8 +256,8 @@ class RoughReadPlannerTest {
     fun blockFailAfterSuccess_interruptsAndKeepsFirstBlock() = runBlocking {
         val db = db()
         val fake = FakeChat()
-        fake.onBlock = { call, _ ->
-            if (call == 1) fullPlan(listOf(0)) else throw AiException("请求失败（HTTP 500）")
+        fake.onBlock = { _, req ->
+            if (req.hasPara(0)) fullPlan(listOf(0)) else throw AiException("请求失败（HTTP 500）")
         }
         val chapterId = seedChapter(db, paras = 2, textLen = 16000)
 
@@ -293,8 +305,8 @@ class RoughReadPlannerTest {
     fun rerun_skipsCompletedBlocksRetriesFailed() = runBlocking {
         val db = db()
         val fake = FakeChat()
-        fake.onBlock = { call, _ ->
-            if (call == 1) fullPlan(listOf(0)) else throw AiException("超时")
+        fake.onBlock = { _, req ->
+            if (req.hasPara(0)) fullPlan(listOf(0)) else throw AiException("超时")
         }
         val chapterId = seedChapter(db, paras = 2, textLen = 16000)
         plannerWithKey(db, fake).run(chapterId)
@@ -352,12 +364,13 @@ class RoughReadPlannerTest {
     fun cancellation_keepsCommittedBlocks() = runBlocking {
         val db = db()
         val fake = FakeChat()
-        fake.onBlock = { call, _ ->
-            if (call == 1) fullPlan(listOf(0)) else throw CancellationException("用户取消")
+        fake.onBlock = { _, req ->
+            if (req.hasPara(0)) fullPlan(listOf(0)) else throw CancellationException("用户取消")
         }
         val chapterId = seedChapter(db, paras = 2, textLen = 16000)
 
-        val result = runCatching { plannerWithKey(db, fake).run(chapterId) }
+        // lanes=1：本用例锁的是「取消前已落库的块保留」，串行才能确定块 1 在取消前完成
+        val result = runCatching { plannerWithKey(db, fake, lanes = 1).run(chapterId) }
         assertTrue("取消应向上传播", result.isFailure)
         assertTrue(result.exceptionOrNull() is CancellationException)
 
@@ -391,8 +404,8 @@ class RoughReadPlannerTest {
     fun unretryableHttp401_failsWithoutRetries() = runBlocking {
         val db = db()
         val fake = FakeChat()
-        fake.onBlock = { call, _ ->
-            if (call == 1) fullPlan(listOf(0)) else throw AiException("API Key 无效或无权限", httpCode = 401)
+        fake.onBlock = { _, req ->
+            if (req.hasPara(0)) fullPlan(listOf(0)) else throw AiException("API Key 无效或无权限", httpCode = 401)
         }
         val chapterId = seedChapter(db, paras = 2, textLen = 16000)
 
@@ -510,6 +523,64 @@ class RoughReadPlannerTest {
         val second = plannerWithKey(db, fake).run(chapterId, force = false)
         assertEquals("二次重跑应命中全标缓存零调用", secondCallsBefore, fake.blockCalls)
         assertEquals(1, second.doneBlocks)
+        db.close()
+    }
+
+    // ---------- 2026-12-11 块级并发：能并发就按闸上限并发，且不超上限 ----------
+
+    @Test
+    fun blocksRunConcurrently_withinLaneLimit() = runBlocking {
+        val db = db()
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val fake = FakeChat()
+        fake.onBlock = { _, req ->
+            val now = inFlight.incrementAndGet()
+            maxInFlight.updateAndGet { m -> maxOf(m, now) }
+            try {
+                // 让四条 lane 真叠在一起：串行实现下 max 只可能是 1
+                kotlinx.coroutines.delay(150)
+                fullPlan(listOf(if (req.hasPara(1)) 1 else 0))
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+        val chapterId = seedChapter(db, paras = 2, textLen = 16000) // 2 块
+
+        val outcome = plannerWithKey(db, fake, lanes = 2).run(chapterId)
+
+        assertNull(outcome.interruptedAtBlock)
+        assertEquals(2, outcome.doneBlocks)
+        assertTrue("两块应在途重叠（实际峰值 ${maxInFlight.get()}）", maxInFlight.get() >= 2)
+        assertTrue("在途块数不得超闸上限（实际峰值 ${maxInFlight.get()}）", maxInFlight.get() <= 2)
+        val paras = db.paragraphDao().byChapter(chapterId)
+        assertTrue("两块都应落库标注", paras.all { it.aiAction == "EXPLAIN" })
+        db.close()
+    }
+
+    /** 并发设置 = 1：退回全串联（旧行为），块严格一块跑完再下一块 */
+    @Test
+    fun laneLimitOne_fallsBackToSerial() = runBlocking {
+        val db = db()
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val fake = FakeChat()
+        fake.onBlock = { _, req ->
+            val now = inFlight.incrementAndGet()
+            maxInFlight.updateAndGet { m -> maxOf(m, now) }
+            try {
+                kotlinx.coroutines.delay(50)
+                fullPlan(listOf(if (req.hasPara(1)) 1 else 0))
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+        val chapterId = seedChapter(db, paras = 2, textLen = 16000)
+
+        val outcome = plannerWithKey(db, fake, lanes = 1).run(chapterId)
+
+        assertNull(outcome.interruptedAtBlock)
+        assertEquals("1 路 = 全串联，峰值在途只能是 1", 1, maxInFlight.get())
         db.close()
     }
 }

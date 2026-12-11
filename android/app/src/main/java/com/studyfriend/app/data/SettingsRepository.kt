@@ -1,6 +1,7 @@
 package com.studyfriend.app.data
 
 import androidx.room.withTransaction
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.SecretCrypto
 import com.studyfriend.app.data.ai.SecretCryptoException
 import com.studyfriend.app.data.ai.SecretStore
@@ -290,6 +291,18 @@ class SettingsRepository(
     /** 视觉兜底开关（OPT-E）：即点即存，与档案体系解耦（开=尝试组装，无可用档案自动跳过） */
     suspend fun saveVisionEnabled(enabled: Boolean) {
         db.settingDao().upsert(SettingEntity(KEY_VISION_ENABLED, if (enabled) "true" else "false"))
+    }
+
+    // ---- AI 最大并发（2026-12-11）：可并发的批量任务（全书分析 / 一章到底 / 讲解单元
+    // ---- / 粗读块）同时在途的 AI 请求上限；1 = 全串联，坏值回退默认 ----
+
+    suspend fun aiMaxConcurrency(): Int =
+        db.settingDao().get(KEY_AI_CONCURRENCY)?.value?.toIntOrNull()
+            ?.takeIf { it in AiConcurrency.MIN..AiConcurrency.MAX } ?: AiConcurrency.DEFAULT
+
+    suspend fun saveAiMaxConcurrency(n: Int) {
+        if (n !in AiConcurrency.MIN..AiConcurrency.MAX) return
+        db.settingDao().upsert(SettingEntity(KEY_AI_CONCURRENCY, n.toString()))
     }
 
     // ---- 阅读字号/行距（功能补齐轮）：无级字号 14..30sp（旧四档 16/18/20/22 天然兼容），
@@ -647,6 +660,8 @@ class SettingsRepository(
         const val KEY_ENC = "api_key_enc"
         const val KEY_DETAIL = "note_detail"
         const val KEY_VISION_ENABLED = "vision_enabled"
+        // AI 最大并发（2026-12-11）：可并发批量任务的在途请求上限（1..10，默认 3）
+        const val KEY_AI_CONCURRENCY = "ai_max_concurrency"
         const val KEY_VISION_MODEL = "vision_model"
         const val KEY_VISION_BASE = "vision_base"
         const val KEY_VISION_KEY_ENC = "vision_key_enc"

@@ -10,7 +10,7 @@
 | AiGate 全局互斥 | Mutex.tryLock 原子占锁 + label/busy StateFlow；粗读与讲解共用一把锁，任何时刻只跑一个 AI 任务；end() 仅持有者 finally 调用（tryBegin 失败路径不触发 end） |
 | join 模式自替换 | start 捕获旧 job → cancel → 新协程 `old?.join()` 后再 tryBegin——旧 job 的 finally gate.end() 必先于 join 返回，消除"cancel 异步、旧锁未释放、新任务假失败"竞态；stop() 只 cancel 不清 job 引用（供下次 join） |
 | 讲解单元枚举 | `enumerateUnits`：EXPLAIN 段→单段单元；GROUP 按 groupId 值聚合（与 M4a countUnits 口径一致），锚=组内 idx==groupId 成员、缺失（孤儿组员）回退组内最小 idx；组员<2 退化单段、>3 截前 3；SKIP/NONE/groupId null 不成单元 |
-| 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 逐单元串行 chatJson（单元级重试 3 次，401/403/404 直断）→ 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
+| 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 逐单元 chatJson（**单元级 N 路并发**，N = 设置页「AI 最大并发」，1 = 全串联；单元级重试 3 次，401/403/404 直断）→ 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
 | 缓存判定 | paraIds 精确匹配 + promptVersion==NOTE_VERSION + friendly 非空三条件；版本过期/force 先删旧行再重生成，插入前再删一次防重 |
 | prompt 输入 | 章 gist/terms + 组内 why（"；"连接）+ 前后段各 800 字 + 段落文本（每段 2500、合计 6000 封顶，余量耗尽即止不出空串条目）；temperature 0.5 / maxTokens 2000（总计划 §75） |
 | 输出规整 | NoteParser：friendly 缺失按单元失败走重试；title 回退锚段前 16 字；analogy 80 / keyPoints 过滤截 5 条各 30 字 / memoryHook 40 / check_questions 过滤截 3（M5 自测卡输入） |
@@ -87,4 +87,5 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
+2026-12-11 · 讲解单元并发改为跟随设置（`AiConcurrency`，1..10，默认 3；旧版硬编码 2 路）：许可只包住单次请求（退避在许可外），全书分析把同一许可池传给粗读/讲解/总结三个 Planner 共用，两层并发不会放大成 N×N；`NotePlannerTest` 补 `concurrencyFollowsSetting`（4 单元 × 4 路峰值 =4、调回 1 峰值 =1）。
 2026-12-11 · 第 2 期抽取流式与思考折叠共用组件并支持平板侧栏复用：新增 `ui/components/AiStreamBlock.kt` 统一随手问与换个讲法的 100ms 节流流式、思考折叠及错误重试状态机；抽取 `QuickQaContent`/`ReNoteContent` 同步供 `ModalBottomSheet` 与平板伴读侧栏复用，并补 `AiStreamBlockTest`（3 例）。

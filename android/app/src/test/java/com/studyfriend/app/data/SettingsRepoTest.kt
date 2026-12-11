@@ -57,6 +57,40 @@ class SettingsRepoTest {
         }
     }
 
+    // ---- AI 最大并发（2026-12-11）：默认 3、1..10 往返、越界与坏值收敛 ----
+
+    @Test
+    fun aiMaxConcurrency_defaultClampAndRoundTrip() = runBlocking {
+        val database = db()
+        val repo = SettingsRepository(database, FakeSecretStore())
+        try {
+            assertEquals(
+                "未设置时按默认值",
+                com.studyfriend.app.data.ai.AiConcurrency.DEFAULT,
+                repo.aiMaxConcurrency(),
+            )
+            repo.saveAiMaxConcurrency(10)
+            assertEquals(10, repo.aiMaxConcurrency())
+            repo.saveAiMaxConcurrency(1)
+            assertEquals("1 = 全串联，允许", 1, repo.aiMaxConcurrency())
+            // 越界值不落库，保持上一个合法值
+            repo.saveAiMaxConcurrency(11)
+            assertEquals(1, repo.aiMaxConcurrency())
+            repo.saveAiMaxConcurrency(0)
+            assertEquals(1, repo.aiMaxConcurrency())
+            // 库里被写坏（手改/旧版本脏数据）→ 回退默认，不崩
+            database.settingDao().upsert(
+                SettingEntity(SettingsRepository.KEY_AI_CONCURRENCY, "十路"),
+            )
+            assertEquals(
+                com.studyfriend.app.data.ai.AiConcurrency.DEFAULT,
+                repo.aiMaxConcurrency(),
+            )
+        } finally {
+            database.close()
+        }
+    }
+
     // ---- 档案体系 ----
 
     @Test
