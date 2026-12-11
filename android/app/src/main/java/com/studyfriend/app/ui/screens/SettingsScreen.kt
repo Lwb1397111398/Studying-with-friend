@@ -44,8 +44,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.sync.WebDavConfig
 import com.studyfriend.app.data.tts.TtsModelManager
@@ -76,6 +78,8 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("设置", style = MaterialTheme.typography.headlineSmall)
+
+            SecretResetNoticeBanner()
 
             // —— 模型入口：AI 档案与各任务指派都在「模型」页配置 ——
             SectionCard {
@@ -577,12 +581,41 @@ private fun WebDavConfigDialog(vm: SettingsViewModel) {
     )
 }
 
-/** 备份与恢复（数据安全轮）：SAF 选位置导出 JSON / 选文件校验后确认整库替换 */
+/** 跨机/重装后检测到本地失效加密键时的统一提示卡（设置页与模型页共用） */
+@Composable
+internal fun SecretResetNoticeBanner() {
+    val app = LocalContext.current.applicationContext as? StudyApp ?: return
+    val secretResetNotice by app.secretResetNotice.collectAsState()
+    if (secretResetNotice.isNullOrBlank()) return
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.errorContainer,
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = secretResetNotice.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { app.dismissSecretResetNotice() }) {
+                Text("知道了")
+            }
+        }
+    }
+}
+
+/** 备份与恢复（第 4 期流式 ZIP v2 + 兼容旧版 JSON）：SAF 选位置导出 / 校验后整库替换 */
 @Composable
 private fun BackupSection(vm: SettingsViewModel) {
     // SAF 存新文件（导出）：系统文件选择器落到用户选的位置
     val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
+        ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri -> uri?.let(vm::exportBackup) }
     // SAF 选已有文件（恢复）：先只解析校验，确认框点了才动库
     val restoreLauncher = rememberLauncherForActivityResult(
@@ -596,11 +629,35 @@ private fun BackupSection(vm: SettingsViewModel) {
     SectionCard {
         Text("备份与恢复", style = MaterialTheme.typography.labelLarge)
         Text(
-            "导出全部学习数据（书、讲解、批注、进度）为一个 JSON 文件，换机/重装后可整库恢复。" +
-                "API Key 不包含在备份里，恢复后需重新填写。",
+            "导出全部学习数据为流式 ZIP 压缩包（支持兼容恢复旧版 JSON），换机/重装后可整库恢复；" +
+                "API Key 与同步密码不包含在备份里。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("包含 PDF 插图文件", style = MaterialTheme.typography.bodySmall)
+            Switch(
+                checked = vm.backupIncludeFigures,
+                onCheckedChange = vm::toggleBackupIncludeFigures,
+                enabled = !vm.backupBusy,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("包含复习评分日志", style = MaterialTheme.typography.bodySmall)
+            Switch(
+                checked = vm.backupIncludeReviewLogs,
+                onCheckedChange = vm::toggleBackupIncludeReviewLogs,
+                enabled = !vm.backupBusy,
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 enabled = !vm.backupBusy,
@@ -638,9 +695,15 @@ private fun BackupSection(vm: SettingsViewModel) {
             onDismissRequest = { vm.cancelRestore() },
             title = { Text("恢复这个备份？") },
             text = {
+                val fmtLabel = if (s.formatVersion >= 2) "ZIP v${s.formatVersion}" else "JSON v${s.formatVersion}"
+                val extras = buildList {
+                    if (s.figureFiles > 0) add("插图 ${s.figureFiles} 张")
+                    if (s.reviewLogs > 0) add("复习日志 ${s.reviewLogs} 条")
+                }.joinToString("、")
+                val extraPart = if (extras.isEmpty()) "" else "、$extras"
                 Text(
-                    "备份内容：${s.books} 本书、${s.chapters} 章、${s.paragraphs} 段正文、" +
-                        "讲解 ${s.paraNotes} 条、批注 ${s.paraMemos} 条。\n\n" +
+                    "备份内容（$fmtLabel）：${s.books} 本书、${s.chapters} 章、${s.paragraphs} 段正文、" +
+                        "讲解 ${s.paraNotes} 条、批注 ${s.paraMemos} 条$extraPart。\n\n" +
                         "当前全部学习数据（书、讲解、批注、做题与复习记录）将被覆盖，此操作无法撤销。",
                 )
             },
@@ -662,11 +725,11 @@ private fun BackupSection(vm: SettingsViewModel) {
     }
 }
 
-/** 导出文件默认名：studyfriend-backup-20261025-1530.json */
+/** 导出文件默认名：studyfriend-backup-20261211-1530.zip */
 private fun backupFileName(): String {
     val stamp = java.time.LocalDateTime.now()
         .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmm"))
-    return "studyfriend-backup-$stamp.json"
+    return "studyfriend-backup-$stamp.zip"
 }
 
 /** 诊断日志导出默认名：studyfriend-diag-20261025-1530.txt */

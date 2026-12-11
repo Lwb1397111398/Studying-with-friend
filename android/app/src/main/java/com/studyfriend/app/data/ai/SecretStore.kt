@@ -20,11 +20,13 @@ interface SecretStore {
  */
 class KeyStoreSecretStore : SecretStore {
 
-    private fun key(): SecretKey {
+    private fun findExistingKey(): SecretKey? {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
-        return newKey()
+        return ks.getKey(ALIAS, null) as? SecretKey
     }
+
+    private fun getOrCreateKey(): SecretKey =
+        findExistingKey() ?: newKey()
 
     /** 生成新密钥。协议固定 Base64(iv||ct)，SecretCrypto 自带随机 IV，
      *  必须开 caller nonce，否则 keystore2 以 CALLER_NONCE_PROHIBITED 拒绝加密 */
@@ -45,7 +47,7 @@ class KeyStoreSecretStore : SecretStore {
     }
 
     override fun encrypt(plain: String): String = try {
-        SecretCrypto.encrypt(plain, key())
+        SecretCrypto.encrypt(plain, getOrCreateKey())
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -62,12 +64,26 @@ class KeyStoreSecretStore : SecretStore {
         }
     }
 
-    override fun decrypt(payload: String): String = try {
-        SecretCrypto.decrypt(payload, key())
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        throw SecretCryptoException("密钥已失效，请重新填写 API Key", e)
+    override fun decrypt(payload: String): String {
+        val k = try {
+            findExistingKey()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw SecretCryptoException("密钥库暂不可用，请重试", e, permanent = false)
+        } ?: throw SecretCryptoException(
+            "本机加密密钥不存在或已重置，请重新填写 API Key",
+            permanent = true,
+        )
+        return try {
+            SecretCrypto.decrypt(payload, k)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecretCryptoException) {
+            throw e
+        } catch (e: Exception) {
+            throw SecretCryptoException("密钥暂不可用，请重新填写 API Key", e, permanent = false)
+        }
     }
 
     private companion object {
@@ -120,6 +136,7 @@ class ResilientSecretStore(context: android.content.Context) : SecretStore {
             // err 本身可能已带"请重新填写"文案，取其 cause 的技术性原因，避免双层包装文案重复
             "密钥已失效，请重新填写 API Key（${err.cause?.message ?: err.message ?: "密文无法解读"}）",
             err,
+            permanent = (err as? SecretCryptoException)?.permanent == true,
         )
     }
 
@@ -158,15 +175,24 @@ class SoftwareKeyFileStore(context: android.content.Context) : SecretStore {
     private val file = java.io.File(context.noBackupFilesDir, "secret_key.bin")
 
     @Synchronized
-    private fun key(): javax.crypto.SecretKey {
-        if (file.exists()) {
-            try {
-                val raw = java.util.Base64.getDecoder().decode(file.readText())
-                return javax.crypto.spec.SecretKeySpec(raw, "AES")
-            } catch (e: Exception) {
-                // 密钥文件损坏（写入中断/磁盘满）：与 keystore 自愈同语义，删除重建
-                file.delete()
-            }
+    private fun findExistingKey(): javax.crypto.SecretKey? {
+        if (!file.exists()) return null
+        return try {
+            val raw = java.util.Base64.getDecoder().decode(file.readText())
+            javax.crypto.spec.SecretKeySpec(raw, "AES")
+        } catch (e: Exception) {
+            // 密钥文件损坏：删掉坏密钥并向上报永久失效（旧密文已不可逆解）
+            file.delete()
+            throw SecretCryptoException("本机软件密钥文件已损坏，请重新填写 API Key", e, permanent = true)
+        }
+    }
+
+    @Synchronized
+    private fun getOrCreateKey(): javax.crypto.SecretKey {
+        try {
+            findExistingKey()?.let { return it }
+        } catch (_: SecretCryptoException) {
+            // 损坏的旧密钥文件已在 findExistingKey() 内删除，此处重新生成并落盘实现自愈
         }
         val k = SecretCrypto.newKey()
         file.parentFile?.mkdirs()
@@ -174,20 +200,30 @@ class SoftwareKeyFileStore(context: android.content.Context) : SecretStore {
         return k
     }
 
-    override fun encrypt(plain: String): String = SecretCrypto.encrypt(plain, key())
+    override fun encrypt(plain: String): String = SecretCrypto.encrypt(plain, getOrCreateKey())
 
-    override fun decrypt(payload: String): String = SecretCrypto.decrypt(payload, key())
+    override fun decrypt(payload: String): String {
+        val k = findExistingKey()
+            ?: throw SecretCryptoException("本机软件密钥文件缺失，请重新填写 API Key", permanent = true)
+        return SecretCrypto.decrypt(payload, k)
+    }
 }
 
-/** 失效路径单测用：可配置 decrypt 抛异常的假实现（可逆"加密"用 reverse 模拟） */
+/** 失效路径单测用：可配置 decrypt 抛暂态或永久异常的假实现（可逆"加密"用 reverse 模拟） */
 class FakeSecretStore(
     private val failDecrypt: Boolean = false,
+    private val permanentFailure: Boolean = false,
 ) : SecretStore {
 
     override fun encrypt(plain: String): String = plain.reversed()
 
     override fun decrypt(payload: String): String {
-        if (failDecrypt) throw SecretCryptoException("模拟密钥失效")
+        if (failDecrypt) {
+            throw SecretCryptoException(
+                if (permanentFailure) "模拟密钥永久失效" else "模拟密钥暂态失效",
+                permanent = permanentFailure,
+            )
+        }
         return payload.reversed()
     }
 }

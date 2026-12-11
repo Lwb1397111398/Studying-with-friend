@@ -2,13 +2,22 @@ package com.studyfriend.app.data.ai
 
 import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** 加解密失败（密钥不匹配/密文被篡改/payload 非法）时抛出 */
-class SecretCryptoException(message: String, cause: Throwable? = null) : Exception(message, cause)
+/**
+ * 加解密失败时抛出：
+ * - [permanent] == true：密文结构损坏 / 密钥永久丢失 / GCM tag 不匹配（换机迁移等场景），永远解不开，可清理旧密文并提示重填；
+ * - [permanent] == false：暂态系统异常（如 KeyStore 服务偶发抖动），保留密文不删。
+ */
+class SecretCryptoException(
+    message: String,
+    cause: Throwable? = null,
+    val permanent: Boolean = false,
+) : Exception(message, cause)
 
 /**
  * AES/GCM 协议层（纯 JVM，可单测）：payload = Base64(iv[12] || ciphertext)。
@@ -33,17 +42,19 @@ object SecretCrypto {
         val raw = try {
             Base64.getDecoder().decode(payload)
         } catch (e: IllegalArgumentException) {
-            throw SecretCryptoException("密文不是合法 Base64", e)
+            throw SecretCryptoException("密文不是合法 Base64", e, permanent = true)
         }
-        if (raw.size <= IV_LEN) throw SecretCryptoException("密文长度不合法")
+        if (raw.size <= IV_LEN) throw SecretCryptoException("密文长度不合法", permanent = true)
         val iv = raw.copyOfRange(0, IV_LEN)
         val ct = raw.copyOfRange(IV_LEN, raw.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         val plain = try {
             cipher.doFinal(ct)
+        } catch (e: AEADBadTagException) {
+            throw SecretCryptoException("密文校验失败（密钥不匹配或密文已损坏）", e, permanent = true)
         } catch (e: Exception) {
-            throw SecretCryptoException("密文校验失败（可能被篡改或密钥不匹配）", e)
+            throw SecretCryptoException("密文解密失败（系统暂态异常）", e, permanent = false)
         }
         return String(plain, Charsets.UTF_8)
     }

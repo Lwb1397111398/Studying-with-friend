@@ -115,6 +115,7 @@ fun ChapterListScreen(
         app.bookAnalysisRunner.state.collect { withContext(Dispatchers.Main) { value = it } }
     }
     var showAnalysisConfirm by remember { mutableStateOf(false) }
+    val requestNotifyPermission = com.studyfriend.app.ui.components.rememberNotificationPermissionRequester()
     val analysisBusy = analysisState is BookAnalysisState.Running || analysisState is BookAnalysisState.Queued
     // 确认弹窗里的预览：本书 level=1 章按序排出的分析计划（哪些分析、哪些跳过）
     val analysisPlan = remember(treeRows) {
@@ -287,6 +288,7 @@ fun ChapterListScreen(
                         enabled = analysisPlan.targetCount > 0,
                         onClick = {
                             showAnalysisConfirm = false
+                            requestNotifyPermission()
                             app.bookAnalysisRunner.start(bookId)
                         },
                     ) { Text("开始分析") }

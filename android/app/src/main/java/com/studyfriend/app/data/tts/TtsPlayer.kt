@@ -77,6 +77,10 @@ class TtsPlayer(
     @Volatile
     private var pausedText: String? = null
 
+    /** 自然播完整段材料时的回调（章尾自动连播下一章用；stop/pause 不触发） */
+    @Volatile
+    var onTrackCompleted: (() -> Unit)? = null
+
     /**
      * 播放入口（toggle 与 resume 共用）：[fromSentence] > 0 时从该句在原文中的偏移
      * 重切子文本续播，句进度回调加回偏移保持全文口径；口径对不上回退整篇从头播。
@@ -142,6 +146,7 @@ class TtsPlayer(
                 _notice.value = null
                 pausedText = null
                 job = null
+                onTrackCompleted?.invoke()
             },
             onError = { msg ->
                 // 用户 stop 已回 Idle：晚到的停止类错误不再覆盖成 Error
@@ -159,9 +164,17 @@ class TtsPlayer(
             stop()
             return
         }
+        play(text)
+    }
+
+    /** 显式从头开播指定文本（会先安全停掉旧任务，不触发旧任务的 onTrackCompleted） */
+    fun play(text: String) {
+        if (job != null) {
+            stop()
+        }
         pausedText = null
         lastToggleText = text
-        DiagLog.i("Tts", "toggle 开始朗读 mode=$mode")
+        DiagLog.i("Tts", "play 开始朗读 mode=$mode")
         launchSpeak(text, fromSentence = 0, totalFull = 0)
     }
 

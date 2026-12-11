@@ -10,10 +10,12 @@ import okio.Buffer
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -43,16 +45,17 @@ object EdgeVoices {
 class EdgeTtsClient(
     private val endpoint: String = DEFAULT_ENDPOINT,
     private val clockSkewProbe: suspend () -> Long? = ::probeServerTime,
+    internal val httpClient: OkHttpClient = SHARED_HTTP_CLIENT,
 ) {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
-        // 绕过系统代理直连：模拟器/部分设备会继承宿主 HTTP 代理，代理对 WSS 长连接掐断
-        // （实测 connection closed）；speech.platform.bing.com 国内直连可达，直连更稳
-        .proxy(java.net.Proxy.NO_PROXY)
-        .build()
+    private val activeSockets = Collections.newSetFromMap(ConcurrentHashMap<WebSocket, Boolean>())
+
+    /** 主动取消所有在途合成 WebSocket（页面或引擎关闭防泄漏） */
+    fun cancelActive() {
+        val snapshot = activeSockets.toList()
+        activeSockets.clear()
+        snapshot.forEach { ws -> runCatching { ws.cancel() } }
+    }
 
     /** 设备时钟偏差秒数（正常 0；401/403 后按服务器 Date 头校正，下次握手生效） */
     @Volatile
@@ -91,7 +94,7 @@ class EdgeTtsClient(
             .build()
 
         val outcome = CompletableDeferred<SynthResult>()
-        val ws = client.newWebSocket(
+        val ws = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
                 private val buffer = Buffer()
@@ -113,10 +116,12 @@ class EdgeTtsClient(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     val code = response?.code
+                    val errMsg = response?.let { "HTTP ${it.code}" }
+                        ?: "${t.javaClass.simpleName}: ${t.message ?: "连接失败"}"
+                    runCatching { response?.close() }
                     outcome.complete(
                         SynthResult.Failure(
-                            response?.let { "HTTP ${it.code}" }
-                                ?: "${t.javaClass.simpleName}: ${t.message ?: "连接失败"}",
+                            errMsg,
                             auth = code == 401 || code == 403,
                         ),
                     )
@@ -127,6 +132,7 @@ class EdgeTtsClient(
                 }
             },
         )
+        activeSockets.add(ws)
         try {
             val result = withTimeoutOrNull(SYNTH_TIMEOUT_MS) { outcome.await() }
             return when (result) {
@@ -141,6 +147,7 @@ class EdgeTtsClient(
                 }
             }
         } finally {
+            activeSockets.remove(ws)
             ws.cancel()
         }
     }
@@ -159,6 +166,18 @@ class EdgeTtsClient(
     }
 
     private companion object {
+        // 共享 OkHttpClient 单例：避免每次实例化 EdgeTtsEngine 重复创建线程池与连接池
+        val SHARED_HTTP_CLIENT: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .pingInterval(15, TimeUnit.SECONDS)
+                // 绕过系统代理直连：模拟器/部分设备会继承宿主 HTTP 代理，代理对 WSS 长连接掐断
+                // （实测 connection closed）；speech.platform.bing.com 国内直连可达，直连更稳
+                .proxy(java.net.Proxy.NO_PROXY)
+                .build()
+        }
+
         const val TAG = "EdgeTts"
         const val SYNTH_TIMEOUT_MS = 20_000L
 
@@ -194,12 +213,15 @@ class EdgeTtsClient(
 private suspend fun probeServerTime(): Long? = withContext(Dispatchers.IO) {
     try {
         val conn = URL("https://speech.platform.bing.com").openConnection() as HttpURLConnection
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 10_000
-        conn.requestMethod = "HEAD"
-        val serverMs = conn.date
-        conn.disconnect()
-        if (serverMs > 0) serverMs / 1000 else null
+        try {
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.requestMethod = "HEAD"
+            val serverMs = conn.date
+            if (serverMs > 0) serverMs / 1000 else null
+        } finally {
+            runCatching { conn.disconnect() }
+        }
     } catch (t: Throwable) {
         android.util.Log.w("EdgeTts", "服务器时间探测失败：${t.message}")
         null

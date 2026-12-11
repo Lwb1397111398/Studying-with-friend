@@ -10,12 +10,16 @@ import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * sherpa-onnx 离线朗读引擎（TTS 双模式之「本地模型」，经验学自「听的思维」项目）。
@@ -36,6 +40,13 @@ class SherpaTtsEngine(private val context: Context) : TtsEngine {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val playing = AtomicBoolean(false)
+    private val generation = AtomicLong(0L)
+
+    @Volatile
+    private var speakJob: Job? = null
+
+    internal val isScopeActive: Boolean
+        get() = scope.isActive
 
     // speak 线程写、stop（主线程）pause/flush，volatile 保证可见
     @Volatile
@@ -55,9 +66,11 @@ class SherpaTtsEngine(private val context: Context) : TtsEngine {
     }
 
     override fun speak(text: String, onSentence: (Int) -> Unit, onDone: () -> Unit, onError: (String) -> Unit) {
+        if (!scope.isActive) return
         stop()
+        val gen = generation.incrementAndGet()
         playing.set(true)
-        scope.launch {
+        speakJob = scope.launch {
             var local: AudioTrack? = null
             try {
                 val engine = obtain()
@@ -90,7 +103,7 @@ class SherpaTtsEngine(private val context: Context) : TtsEngine {
                 var totalFrames = 0
                 val chunkCb = TtsChunkCallback(object : TtsChunkCallback.Handler {
                     override fun onChunk(samples: FloatArray): Boolean {
-                        if (!playing.get()) return false
+                        if (!playing.get() || gen != generation.get()) return false
                         if (samples.isNotEmpty()) {
                             val pcm = ShortArray(samples.size)
                             for (i in samples.indices) {
@@ -99,23 +112,25 @@ class SherpaTtsEngine(private val context: Context) : TtsEngine {
                             totalFrames += samples.size
                             t.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
                         }
-                        return playing.get()
+                        return playing.get() && gen == generation.get()
                     }
                 })
                 // 逐句合成、AudioTrack 跨句复用；每句写完推进句进度（领先实际播出约一个缓冲量，
                 // 高亮跟随够用）；speed 用当前 rate，朗读中调速下一句生效
                 for ((i, s) in sentences.withIndex()) {
-                    if (!playing.get()) return@launch
+                    if (!playing.get() || gen != generation.get()) return@launch
                     engine.generateWithCallback(s, VOICE_ID, rate, chunkCb)
-                    if (playing.get()) onSentence(i + 1)
+                    if (playing.get() && gen == generation.get()) onSentence(i + 1)
                 }
-                if (!playing.get()) return@launch
+                if (!playing.get() || gen != generation.get()) return@launch
                 // 合成完了，等缓冲区里最后一段播出去再收尾
-                while (playing.get() && t.playbackHeadPosition < totalFrames) delay(100)
+                while (playing.get() && gen == generation.get() && t.playbackHeadPosition < totalFrames) delay(100)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 return@launch
             } catch (e: Throwable) {
-                if (playing.getAndSet(false)) onError("离线朗读失败：${e.message ?: "未知错误"}")
+                if (gen == generation.get() && playing.getAndSet(false)) {
+                    onError("离线朗读失败：${e.message ?: "未知错误"}")
+                }
                 return@launch
             } finally {
                 track = null
@@ -128,20 +143,24 @@ class SherpaTtsEngine(private val context: Context) : TtsEngine {
                 } catch (_: Exception) {
                 }
             }
-            if (playing.getAndSet(false)) onDone()
+            if (gen == generation.get() && playing.getAndSet(false)) onDone()
         }
     }
 
     override fun stop() {
+        generation.incrementAndGet()
         playing.set(false)
+        speakJob?.cancel()
+        speakJob = null
         // pause+flush 立即掐声；合成回调下一片返回 false，native 停止，job 自然退出
-        track?.pause()
-        track?.flush()
+        runCatching { track?.pause() }
+        runCatching { track?.flush() }
     }
 
-    /** 页面销毁：只停播。native 引擎单例常驻，避免每次进页重载数秒 */
+    /** 引擎释放：停播 + 取消协程作用域防泄漏；native 引擎单例继续常驻避免重加载 */
     override fun shutdown() {
         stop()
+        scope.cancel()
     }
 
     private fun obtain(): OfflineTts {

@@ -11,9 +11,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -39,6 +42,9 @@ class EdgeTtsEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val playing = AtomicBoolean(false)
 
+    internal val isScopeActive: Boolean
+        get() = scope.isActive
+
     // stop 时整根取消：预取中的 WebSocket 合成协程跟着取消（finally 里 ws.cancel 收口）
     @Volatile
     private var speakJob: Job? = null
@@ -61,6 +67,7 @@ class EdgeTtsEngine(
     }
 
     override fun speak(text: String, onSentence: (Int) -> Unit, onDone: () -> Unit, onError: (String) -> Unit) {
+        if (!scope.isActive) return
         stop()
         playing.set(true)
         speakJob = scope.launch {
@@ -114,9 +121,11 @@ class EdgeTtsEngine(
         }
     }
 
-    /** 页面销毁：只停播（client 无常驻资源，OkHttp 空闲连接自动回收） */
+    /** 页面销毁或引擎彻底释放：停播 + 掐断在途 WebSocket + 取消作用域防泄漏 */
     override fun shutdown() {
         stop()
+        client.cancelActive()
+        scope.cancel()
     }
 
     /**
@@ -147,14 +156,17 @@ class EdgeTtsEngine(
                 playerDone = done
             } catch (t: Throwable) {
                 android.util.Log.w("EdgeTts", "播放初始化失败：${t.message}")
+                runCatching { mp.release() }
                 player = null
                 playerDone = null
                 done.complete(false)
             }
         }
-        val ok = done.await()
-        withContext(Dispatchers.Main) { releasePlayer() }
-        return ok
+        return try {
+            done.await()
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) { releasePlayer() }
+        }
     }
 
     private fun releasePlayer() {

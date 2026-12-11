@@ -42,6 +42,12 @@ abstract class AiTaskRunner<S : Any>(
 
     protected abstract fun failureState(id: Long, message: String, keyIssue: Boolean): S
 
+    /** 任务被当前轮次取消（非新任务替换）时的收口钩子 */
+    protected open fun onTaskCancelled(id: Long) = Unit
+
+    /** 任务异常或排队超时失败（非新任务替换）时的收口钩子 */
+    protected open fun onTaskFailed(id: Long, message: String) = Unit
+
     /**
      * 启动（或替换）一个 AI 任务。[fallbackError] 是异常无 message 时的兜底
      * 文案（各入口不同：启动失败/归并失败/生成失败）。
@@ -58,11 +64,13 @@ abstract class AiTaskRunner<S : Any>(
                 gate.awaitBegin(gateLabel, AWAIT_TIMEOUT_MS)
             } catch (e: CancellationException) {
                 // stop/替换发生在排队挂起期间：锁未被半获得，直接退出（stop 已写 Idle）
+                if (coroutineContext[Job] === job) onTaskCancelled(id)
                 throw e
             }
             if (!acquired) {
                 DiagLog.w("AiTask", "$gateLabel#$id 排队等待超时（>${AWAIT_TIMEOUT_MS / 60000} 分钟）")
                 setState(failureState(id, WAIT_TIMEOUT_MESSAGE, keyIssue = false))
+                if (coroutineContext[Job] === job) onTaskFailed(id, WAIT_TIMEOUT_MESSAGE)
                 return@launch
             }
             try {
@@ -70,13 +78,18 @@ abstract class AiTaskRunner<S : Any>(
             } catch (e: CancellationException) {
                 // 被新 start 替换：新任务自己会写状态，这里不要把状态抹回
                 DiagLog.i("AiTask", "$gateLabel#$id 被取消（stop 或被新任务替换）")
-                if (coroutineContext[Job] === job) setState(idleState())
+                if (coroutineContext[Job] === job) {
+                    setState(idleState())
+                    onTaskCancelled(id)
+                }
                 throw e
             } catch (e: Exception) {
                 // 只在本 job 仍是现任时覆盖状态：stop/start 替换后旧 job 的迟到异常不得刷掉新状态
-                DiagLog.e("AiTask", "$gateLabel#$id 失败：${e.message ?: fallbackError}", e)
+                val msg = e.message ?: fallbackError
+                DiagLog.e("AiTask", "$gateLabel#$id 失败：$msg", e)
                 if (coroutineContext[Job] === job) {
-                    setState(failureState(id, e.message ?: fallbackError, keyIssue = e is MissingKeyException))
+                    setState(failureState(id, msg, keyIssue = e is MissingKeyException))
+                    onTaskFailed(id, msg)
                 }
             } finally {
                 gate.end()

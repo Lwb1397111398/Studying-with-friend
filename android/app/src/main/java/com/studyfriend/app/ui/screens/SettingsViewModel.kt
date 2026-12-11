@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.BackupException
 import com.studyfriend.app.data.BackupManager
+import com.studyfriend.app.data.BackupOptions
 import com.studyfriend.app.data.BackupSummary
 import com.studyfriend.app.data.DiagLog
 import com.studyfriend.app.data.SettingsRepository
@@ -100,22 +101,47 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     var pendingRestore by mutableStateOf<PendingRestore?>(null)
         private set
 
-    /** 导出备份到 SAF 选定的位置 */
+    /** 流式 ZIP 备份选项（第 4 期） */
+    var backupIncludeFigures by mutableStateOf(true)
+        private set
+    var backupIncludeReviewLogs by mutableStateOf(true)
+        private set
+
+    fun toggleBackupIncludeFigures(enabled: Boolean) {
+        backupIncludeFigures = enabled
+    }
+
+    fun toggleBackupIncludeReviewLogs(enabled: Boolean) {
+        backupIncludeReviewLogs = enabled
+    }
+
+    /** 导出备份到 SAF 选定的位置（默认流式 ZIP v2） */
     fun exportBackup(uri: Uri) {
         if (backupBusy) return
         backupBusy = true
         backupMessage = null
+        val options = BackupOptions(
+            includeFigures = backupIncludeFigures,
+            includeReviewLogs = backupIncludeReviewLogs,
+        )
         viewModelScope.launch {
             try {
                 val app = getApplication<StudyApp>()
-                val summary = app.contentResolver.openOutputStream(uri)?.use { backupManager.exportTo(it) }
+                val summary = withContext(Dispatchers.IO) {
+                    app.contentResolver.openOutputStream(uri)?.use { backupManager.exportZipTo(it, options) }
+                }
                 if (summary == null) {
                     backupIsError = true
                     backupMessage = "导出失败：无法写入所选位置"
                 } else {
                     backupIsError = false
-                    backupMessage = "已导出 ${summary.books} 本书、${summary.chapters} 章、" +
-                        "${summary.paragraphs} 段正文（讲解 ${summary.paraNotes} 条、批注 ${summary.paraMemos} 条）"
+                    val extras = buildList {
+                        if (summary.figureFiles > 0) add("插图 ${summary.figureFiles} 张")
+                        if (summary.reviewLogs > 0) add("复习日志 ${summary.reviewLogs} 条")
+                    }.joinToString("、")
+                    val suffix = if (extras.isEmpty()) "" else "、$extras"
+                    backupMessage = "已导出 ZIP 备份：${summary.books} 本书、${summary.chapters} 章、" +
+                        "${summary.paragraphs} 段正文（讲解 ${summary.paraNotes} 条、批注 ${summary.paraMemos} 条$suffix）"
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -134,7 +160,9 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val app = getApplication<StudyApp>()
-                val summary = app.contentResolver.openInputStream(uri)?.use { backupManager.peek(it) }
+                val summary = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.use { backupManager.peek(it) }
+                }
                 if (summary == null) {
                     backupIsError = true
                     backupMessage = "恢复失败：无法读取所选文件"
@@ -163,14 +191,21 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val app = getApplication<StudyApp>()
-                val summary = app.contentResolver.openInputStream(pending.uri)?.use { backupManager.restoreFrom(it) }
+                val summary = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(pending.uri)?.use { backupManager.restoreFrom(it) }
+                }
                 if (summary == null) {
                     backupIsError = true
                     backupMessage = "恢复失败：无法读取所选文件"
                 } else {
                     backupIsError = false
+                    val extras = buildList {
+                        if (summary.figureFiles > 0) add("插图 ${summary.figureFiles} 张")
+                        if (summary.reviewLogs > 0) add("复习日志 ${summary.reviewLogs} 条")
+                    }.joinToString("、")
+                    val extraText = if (extras.isEmpty()) "" else "（含$extras）"
                     backupMessage = "已恢复 ${summary.books} 本书、${summary.chapters} 章、" +
-                        "${summary.paragraphs} 段正文；AI Key 未受影响，如模型配置有变请到模型页核对"
+                        "${summary.paragraphs} 段正文$extraText；AI Key 未受影响，如模型配置有变请到模型页核对"
                     // 恢复换掉了整套学习数据，回读设置页自身状态防止显示残留旧值
                     themeMode = repo.themeMode()
                     ttsRate = repo.ttsRate()
@@ -488,6 +523,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 repo.saveTtsRate(clamped)
+                getApplication<StudyApp>().refreshTtsConfig()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -508,6 +544,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 repo.saveTtsEngineMode(mode)
+                getApplication<StudyApp>().refreshTtsConfig()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -523,6 +560,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 repo.saveTtsEdgeVoice(voice)
+                getApplication<StudyApp>().refreshTtsConfig()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

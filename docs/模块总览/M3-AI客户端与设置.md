@@ -15,8 +15,8 @@
 | 模型档案（LlmProfile） | 模型页 | 一个档案 = 一家服务商：名称 + API 地址 + Key（每档独立加密）+ 默认模型名 + 温度。档案列表永不为空（无配置自动建「主力」默认档）。编辑弹层含查找模型、测试连接（流式 ping）、删除（至少留一档；删除自动回收指派） |
 | 按任务指派（LlmAssign） | 模型页 | 四角色各自指派档案，**即点即存**：主力（总结/总览/导图/粗读章级合并）、讲解（段落讲解/粗读批注/随手问/换个讲法/判卷——未指派跟随主力）、视觉转写（扫描页整页转写——未指派跟随主力）、备用视觉接力（主视觉限流时自动接力——未指派不启用，不回退主力 Key） |
 | 「查找模型」 | 模型页编辑弹层 | `AiClient.listModels`：GET `{base}/models`（Bearer）拉服务商模型列表 → 搜索弹窗点选回填。宽松解析 `data[].id`（兜底 `model`/`name` 字段、裸数组、只认字符串值），排序去重；解析不动返回空列表、401/404 等抛人话 AiException。**拉取失败仍可手填**。地址/Key 用编辑器当前值（未保存的新 Key 优先） |
-| Key 加密存储 | — | AndroidKeyStore AES-256 + SecretCrypto 协议（12B IV + 128 位 GCM tag，`Base64(iv||ct)`），明文 Key 永不落库。每档案独立密文 `llm_key_<id>_enc`（`_enc` 后缀=备份导出自动排除、恢复不碰） |
-| 密钥失效自愈 | — | 解密异常保留密文（keystore 可能暂时故障）；仅「结构性损坏」（k1:/s1: 标记但非合法 Base64）删除重填（decryptProfileKeyOrNull） |
+| Key 加密存储与启动自愈（第 4 期升级） | StudyApp / 设置 / 模型页 | AndroidKeyStore AES-256（失败回退 `SoftwareKeyFileStore`）+ `SecretCrypto` 协议（12B IV + 128 位 GCM tag，`Base64(iv||ct)`），每档案独立密文 `llm_key_<id>_enc`。`SecretCryptoException` 新增 `permanent` 标记：区分 `AEADBadTagException`/损坏 Base64/密钥文件缺失等**永久失效**（`permanent = true`，解密路径不再顺手新建密钥文件，立即清理旧密文）与 KeyStore 偶发异常（`permanent = false`，保留密文防误删）。App 启动通过 `SettingsRepository.auditUnreadableSecrets()` 审计全部 `*_enc` 键并在 `StudyApp.secretResetNotice` 置提示，设置页与模型页顶部展示醒目 `SecretResetNoticeBanner` 引导重新填写 API Key 或同步密码。 |
+| 流式 ZIP 备份与选项（第 4 期） | 设置页 / SettingsViewModel | `BackupSection` 默认导出 ZIP v2（SAF `CreateDocument("application/zip")`，文件名为 `studyfriend-backup-yyyyMMdd-HHmm.zip`），同时在恢复选择器中按文件头魔数兼容旧版 JSON v1。界面提供「包含 PDF 插图文件」与「包含复习评分日志」两档开关，导出与恢复全部迁至 `Dispatchers.IO` 后台执行，恢复确认弹窗展示格式版本、插图张数与复习日志条数。 |
 | 旧配置迁移 | — | 首次 loadLlm 一次性迁移：主力→「主力」档；讲解模型名≠主力模型→「讲解」档；视觉组→「视觉转写」档（保持旧默认 LongCat 行为）；备用视觉三键齐→「备用视觉」档。Key 密文原值平移（同一 SecretStore 格式）。旧键不删（降级安全），幂等（llm_profiles 键存在即跳过） |
 | URL 规范化 | — | trim → 去尾 / → 非 `/chat/completions` 结尾自动拼上；`normalizeModelsUrl` 同理拼 `/models` |
 | SSE 流式 | — | OpenAI 兼容 `/chat/completions`，`stream:true`，onDelta 逐块回调。**2026-11-28 起传输层换 OkHttp 4.12 单例（依赖朗读模块已引入）共享连接池**：旧 HttpURLConnection 每次 `disconnect()` 连接零复用，一键分析逐章连环调用每章重付 DNS+TCP+TLS（首字平白多零点几秒）；OkHttp 池默认 5 空闲连接/5 分钟 keep-alive，同端点连续调用复用握手。readTimeout 按请求不同 → per-call `newBuilder` 覆盖（共享连接池不分池）；取消哨兵从 `disconnect()` 换 `call.cancel()`（同样立即打断阻塞读）；错误头读取 `errorStream` 手工 300 字节 → `peekBody(300)`。对外签名/错误文案/日志埋点全部不变 |
@@ -35,7 +35,7 @@
 - `android/app/src/main/java/com/studyfriend/app/data/ai/`（`AiClient.kt`、`ProfileRateLimiter.kt`、`AiLogBus.kt`、`AiConcurrency.kt`、`PromptLoader.kt`、`SecretCrypto.kt`、`SecretStore.kt`）
 - `android/app/src/main/java/com/studyfriend/app/data/LlmProfiles.kt`、`android/app/src/main/java/com/studyfriend/app/data/SettingsRepository.kt`
 - `android/app/src/main/java/com/studyfriend/app/ui/screens/ModelsScreen.kt`、`ModelsViewModel.kt`、`AiLogScreen.kt`、`SettingsScreen.kt`、`SettingsViewModel.kt`
-- `android/app/src/test/java/com/studyfriend/app/data/ai/AiClientTest.kt`、`ProfileRateLimiterTest.kt`、`AiLogBusTest.kt`、`android/app/src/test/java/com/studyfriend/app/data/SettingsRepoTest.kt`
+- `android/app/src/test/java/com/studyfriend/app/data/ai/AiClientTest.kt`、`ProfileRateLimiterTest.kt`、`AiLogBusTest.kt`、`SecretCryptoTest.kt`、`android/app/src/test/java/com/studyfriend/app/data/SettingsRepoTest.kt`
 
 ## 关键文件
 
@@ -48,13 +48,13 @@ data/ai/AiLogBus.kt            （新）AI 运行日志中枢：begin/streaming/
 data/ai/AiConcurrency.kt       全局 AI 并发闸（2026-12-11）：共享 Semaphore 许可池，1..10，默认 3
                                （AiRateLimiter.kt 已于 2026-12-11 删除：全局 RPM 限流按老板要求移除，
                                  请求节奏交给服务商 429 + 各 Planner 退避重试）
-data/ai/SecretCrypto.kt        AES/GCM 协议（纯 JVM object）
-data/ai/SecretStore.kt         接口 + KeyStoreSecretStore + FakeSecretStore（测试）
+data/ai/SecretCrypto.kt        AES/GCM 协议（纯 JVM object，含 SecretCryptoException.permanent 永久失效标记）
+data/ai/SecretStore.kt         接口 + KeyStoreSecretStore + SoftwareKeyFileStore + ResilientSecretStore + FakeSecretStore（解密不新建密钥）
 ui/screens/ModelsViewModel.kt  （重写）档案列表/编辑弹层状态机（ProfileEditor）/指派/查找/测试连接/OCR
-ui/screens/ModelsScreen.kt     （重写）三张书房卡 + 编辑弹层（12dp 圆角输入）+ 指派选择弹层 + 模型选择弹层
+ui/screens/ModelsScreen.kt     （重写）三张书房卡 + 跨机密钥失效重填横幅（SecretResetNoticeBanner）+ 编辑弹层
 ui/components/SectionCard.kt   （新）书房分区卡共用组件（设置页/模型页）
-ui/screens/SettingsViewModel.kt refreshSummary + WebDAV 配置/连通测试/同步进度状态机（webdav_password_enc 加密持久化）
-ui/screens/SettingsScreen.kt    设置页主列表（720dp 居中）+ 云同步（WebDAV）卡片与坚果云预设配置弹窗
+ui/screens/SettingsViewModel.kt refreshSummary + WebDAV 配置/同步 + 流式 ZIP v2 备份选项状态机（Dispatchers.IO 调度）
+ui/screens/SettingsScreen.kt    设置页主列表 + SecretResetNoticeBanner + WebDAV 卡片 + ZIP 备份/恢复开关卡片
 ui/screens/AiLogScreen.kt      （新）AI 运行日志页：状态徽章+统计行+流式正文，250ms 活跃跳动刷新
 data/study/NotePlanner.kt      resolveLlm(NOTE)（讲解档案；落库记实际模型供缓存判定）
 data/study/RoughReadPlanner.kt 逐块批注 resolveLlm(NOTE)；章级归并 resolveLlm(MAIN)
@@ -100,4 +100,4 @@ test/.../AiClientTest.kt       14 用例（listModels 解析/裸数组容错/脏
 
 ## 最后更新
 
-2026-12-11 · 第 3 期中转站 AI 深度升级：`AiClient` 兼容 `delta.reasoning_content`/`reasoning` 思考通道、支持 `none` 关闭思考与 HTTP 400 参数剥离降级，修复 `chatJsonFallback` 末尾 `assistant` 报错；新增 `include_usage` Token 与人民币成本账本（`ai_usage_logs` + `AiLogScreen`）及按档案独立可配 `ProfileRateLimiter`（RPM 平滑限流）。
+2026-12-11 · 第 4 期跨机密钥失效自愈与流式 ZIP 备份界面：`SecretCryptoException` 增加 `permanent` 区分永久失效与暂态抖动，解密不再顺手新建密钥文件（`SoftwareKeyFileStore.getOrCreateKey` 保留损坏自愈），`SettingsRepository.auditUnreadableSecrets()` 在启动后自动清理失效 `_enc` 条目并在 `SettingsScreen`/`ModelsScreen` 展示重填引导横幅；`SettingsViewModel`/`SettingsScreen` 接入流式 ZIP 备份选项（含插图/复习日志开关）与 IO 后台调度，`SettingsRepoTest`（17 例）、`SecretCryptoTest`（7 例）、`ResilientSecretStoreTest`（5 例）通过。

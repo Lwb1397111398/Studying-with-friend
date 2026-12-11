@@ -4,6 +4,8 @@ import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.bg.LongTaskCoordinator
+import com.studyfriend.app.data.bg.LongTaskKind
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -127,9 +129,13 @@ class ChapterAnalysisRunner(
     private val chatTextFn: ChatTextFn,
     scope: CoroutineScope,
     gate: AiGate = AiGate(),
+    private val longTaskCoordinator: LongTaskCoordinator? = null,
 ) : AiTaskRunner<ChapterAnalysisState>(gate, scope) {
 
     override val gateLabel = "一章到底"
+
+    @Volatile
+    private var activeChapterTitle: String = ""
 
     private val _state = MutableStateFlow<ChapterAnalysisState>(ChapterAnalysisState.Idle)
     val state: StateFlow<ChapterAnalysisState> = _state.asStateFlow()
@@ -140,6 +146,26 @@ class ChapterAnalysisRunner(
     override fun queuedState(id: Long): ChapterAnalysisState = ChapterAnalysisState.Queued(id)
     override fun failureState(id: Long, message: String, keyIssue: Boolean) =
         ChapterAnalysisState.Failed(id, message, keyIssue)
+
+    override fun onTaskCancelled(id: Long) {
+        longTaskCoordinator?.complete(
+            kind = LongTaskKind.CHAPTER_ANALYSIS,
+            title = "「${activeChapterTitle.ifBlank { "本章" }}」一章到底已停止",
+            message = "已完成部分已保存，随时可继续",
+            isError = false,
+            notifyCompletion = false,
+        )
+    }
+
+    override fun onTaskFailed(id: Long, message: String) {
+        longTaskCoordinator?.complete(
+            kind = LongTaskKind.CHAPTER_ANALYSIS,
+            title = "「${activeChapterTitle.ifBlank { "本章" }}」一章到底失败",
+            message = message,
+            isError = true,
+            notifyCompletion = true,
+        )
+    }
 
     /** 启动本章三件套（已完成步骤零调用跳过，重跑即续跑不烧钱） */
     fun start(chapterId: Long) = launchTask(chapterId, "一章到底启动失败") { runChapter(chapterId) }
@@ -160,6 +186,15 @@ class ChapterAnalysisRunner(
         } catch (e: CancellationException) {
             throw e
         } ?: return ChapterAnalysisState.Succeeded(chapterId, "找不到这一章")
+        activeChapterTitle = chapter.title
+        longTaskCoordinator?.registerOrUpdate(
+            kind = LongTaskKind.CHAPTER_ANALYSIS,
+            title = "一章到底 · ${chapter.title}",
+            detail = "准备执行粗读 → 讲解 → 总结…",
+            progress = 0,
+            max = 3,
+            onCancel = { stop() },
+        )
         // 单章也有可并发的地方（章内讲解单元、粗读块）：按设置页「AI 最大并发」建同一个许可池
         val aiGate = AiConcurrency(settings.aiMaxConcurrency())
         val outcome = runChapterSteps(
@@ -170,8 +205,29 @@ class ChapterAnalysisRunner(
             chapterId,
         ) { phase, d, t, skipped ->
             setState(ChapterAnalysisState.Running(chapterId, phase, d, t, skipped))
+            val step = when (phase) {
+                "粗读" -> 0
+                "讲解" -> 1
+                else -> 2
+            }
+            val detail = if (t > 0) "$phase：$d/$t" else "${phase}中…"
+            longTaskCoordinator?.registerOrUpdate(
+                kind = LongTaskKind.CHAPTER_ANALYSIS,
+                title = "一章到底 · ${chapter.title}",
+                detail = detail,
+                progress = step,
+                max = 3,
+                onCancel = { stop() },
+            )
         }
         if (outcome.interruptedMessage != null) {
+            longTaskCoordinator?.complete(
+                LongTaskKind.CHAPTER_ANALYSIS,
+                "「${chapter.title}」一章到底已中断",
+                outcome.interruptedMessage,
+                isError = true,
+                notifyCompletion = true,
+            )
             return ChapterAnalysisState.Interrupted(chapterId, outcome.interruptedMessage)
         }
         val message = if (outcome.skipNotes.isEmpty()) {
@@ -179,6 +235,13 @@ class ChapterAnalysisRunner(
         } else {
             "本章已尽力完成（${outcome.skipNotes.joinToString("；")}）"
         }
+        longTaskCoordinator?.complete(
+            LongTaskKind.CHAPTER_ANALYSIS,
+            "「${chapter.title}」一章到底完成",
+            message,
+            isError = false,
+            notifyCompletion = true,
+        )
         return ChapterAnalysisState.Succeeded(chapterId, message)
     }
 }

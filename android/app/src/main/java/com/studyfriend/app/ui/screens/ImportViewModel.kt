@@ -20,6 +20,7 @@ import androidx.lifecycle.viewModelScope
 import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.BookRepository
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.bg.LongTaskKind
 import com.studyfriend.app.data.db.BookEntity
 import com.studyfriend.app.data.db.ChapterEntity
 import com.studyfriend.app.data.db.DbValues
@@ -321,6 +322,8 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
             busy = true
             error = null
             cancelFlag.set(false)
+            var ocrForegroundActive = false
+            var ocrBookLabel = "扫描书"
             try {
                 try {
                     app.contentResolver.takePersistableUriPermission(
@@ -381,8 +384,18 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                             ocrMode = ocrReady,
                         )
                         if (result.scanned && ocrReady) {
-                            // 本地 OCR 主路径：两遍法识别 → 兜底页交视觉队列；视觉不整书转写
-                            val ocrResult = runOcrPath(app, uri)
+                            // 本地 OCR 主路径接入统一 dataSync 前台服务保活（第 4 期）
+                            ocrBookLabel = bookTitle.ifBlank { KitBookParser.preferredTitle(null, displayName) }
+                            ocrForegroundActive = true
+                            app.longTaskCoordinator.registerOrUpdate(
+                                kind = LongTaskKind.OCR_IMPORT,
+                                title = "扫描书识别 · 《$ocrBookLabel》",
+                                detail = "正在初始化本地 OCR…",
+                                progress = -1,
+                                max = 0,
+                                onCancel = { cancelImport() },
+                            )
+                            val ocrResult = runOcrPath(app, uri, ocrBookLabel)
                             lastPdfResult = ocrResult // 批B：目录重试复用，不重新提取
                             pendingFigures = emptyList() // ocrMode 下 figures 已空，防御性清
                             figureStats = null
@@ -493,22 +506,94 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
                     if (author.isBlank() && !mdAuthor.isNullOrBlank()) author = mdAuthor!!
                 }
                 parse()
-                // 批B：大书 OCR/提取期间用户可离开导入页（识别在 viewModelScope 后台继续）；
-                // 完成时人不在导入页 → 通知召回（通知权限被拒时静默，回来照常看到结果）
-                if (chapters.isNotEmpty() && !uiVisible) notifyImportReady()
+                // 批B & 第4期：OCR 任务由 LongTaskCoordinator 统一收口完成通知（不与 notifyImportReady 重发）
+                if (ocrForegroundActive) {
+                    val label = bookTitle.ifBlank { ocrBookLabel }
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$label》准备完成",
+                        message = "识别完成，点击回到导入流程确认目录",
+                        isError = false,
+                        notifyCompletion = chapters.isNotEmpty() && !uiVisible,
+                    )
+                    ocrForegroundActive = false
+                } else if (chapters.isNotEmpty() && !uiVisible) {
+                    notifyImportReady()
+                }
             } catch (e: DecodeException) {
+                if (ocrForegroundActive) {
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$ocrBookLabel》识别失败",
+                        message = e.message ?: "解码失败",
+                        isError = true,
+                        notifyCompletion = !uiVisible,
+                    )
+                    ocrForegroundActive = false
+                }
                 failRead(e.message)
             } catch (e: CancelledImportException) {
+                if (ocrForegroundActive) {
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$ocrBookLabel》识别已取消",
+                        message = "已完成页已保存，下次可断点续跑",
+                        isError = false,
+                        notifyCompletion = false,
+                    )
+                    ocrForegroundActive = false
+                }
                 // 取消≠失败：保留既有 chapters/sourceText，仅提示
                 parseNote = "已取消导入"
             } catch (e: PdfImportException) {
+                if (ocrForegroundActive) {
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$ocrBookLabel》识别失败",
+                        message = e.message ?: "导入失败",
+                        isError = true,
+                        notifyCompletion = !uiVisible,
+                    )
+                    ocrForegroundActive = false
+                }
                 failRead(e.message)
             } catch (e: OutOfMemoryError) {
                 // Error 不被 Exception 接住，不带这条超大 TXT 会直接崩进程（最终 QA P2-3，对齐 PdfLoader 兜底）
-                failRead("这本书太大，内存装不下；建议拆分成几个文件或改用粘贴导入")
+                val msg = "这本书太大，内存装不下；建议拆分成几个文件或改用粘贴导入"
+                if (ocrForegroundActive) {
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$ocrBookLabel》识别失败",
+                        message = msg,
+                        isError = true,
+                        notifyCompletion = !uiVisible,
+                    )
+                    ocrForegroundActive = false
+                }
+                failRead(msg)
             } catch (e: Exception) {
-                failRead("读取失败：${e.message ?: "未知错误"}")
+                val msg = "读取失败：${e.message ?: "未知错误"}"
+                if (ocrForegroundActive) {
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$ocrBookLabel》识别失败",
+                        message = msg,
+                        isError = true,
+                        notifyCompletion = !uiVisible,
+                    )
+                    ocrForegroundActive = false
+                }
+                failRead(msg)
             } finally {
+                if (ocrForegroundActive) {
+                    app.longTaskCoordinator.complete(
+                        kind = LongTaskKind.OCR_IMPORT,
+                        title = "《$ocrBookLabel》识别已结束",
+                        message = "",
+                        isError = false,
+                        notifyCompletion = false,
+                    )
+                }
                 busy = false
                 progress = null
                 phase = null
@@ -552,7 +637,7 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
      * 离线校验快照 + debug 抽样落盘 → 记 ocrImported（parseNote 反馈入口标记）。
      * 引擎 close 由 Runner 的 finally 保证（v1.2 P2-3）。
      */
-    private suspend fun runOcrPath(app: StudyApp, uri: Uri): PdfExtractResult {
+    private suspend fun runOcrPath(app: StudyApp, uri: Uri, bookLabel: String): PdfExtractResult {
         // S7 E2E 实录：提取段满格 progress 残留会让 ImportScreen 的 p!=null 分支盖掉
         // phase 文案，OCR 全程显示「提取 PDF 461/461 页」=卡死假象；先清让位 phase 进度
         progress = null
@@ -562,8 +647,16 @@ class ImportViewModel(app: Application) : AndroidViewModel(app) {
             onProgress = { p, t, etaSeconds ->
                 // 实测均速 ETA（2026-10-11 修：原静态 1.24s/页在慢机上偏短数倍，老板按错误
                 // 预期等待黑屏断连）；<1 分钟直说，不给凑整的假分钟数
-                phase = "本地文字识别 第 $p/$t 页（" +
-                    if (etaSeconds >= 60) "约剩 ${etaSeconds / 60} 分钟）" else "不到 1 分钟）"
+                val etaText = if (etaSeconds >= 60) "约剩 ${etaSeconds / 60} 分钟" else "不到 1 分钟"
+                phase = "本地文字识别 第 $p/$t 页（$etaText）"
+                app.longTaskCoordinator.registerOrUpdate(
+                    kind = LongTaskKind.OCR_IMPORT,
+                    title = "扫描书识别 · 《$bookLabel》",
+                    detail = "第 $p/$t 页（$etaText）",
+                    progress = p,
+                    max = t,
+                    onCancel = { cancelImport() },
+                )
             },
             isCancelled = { cancelFlag.get() },
             aiVerticalCheck = ::aiVerticalCheck,

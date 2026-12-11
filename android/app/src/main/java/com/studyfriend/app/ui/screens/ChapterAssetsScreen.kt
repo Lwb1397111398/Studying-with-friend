@@ -68,11 +68,6 @@ import com.studyfriend.app.data.study.RecallJudge
 import com.studyfriend.app.data.study.SummaryRunState
 import com.studyfriend.app.data.study.buildExportMd
 import com.studyfriend.app.data.study.decodeCheckQuestions
-import com.studyfriend.app.data.tts.AndroidTtsEngine
-import com.studyfriend.app.data.tts.EdgeTtsEngine
-import com.studyfriend.app.data.tts.SherpaTtsEngine
-import com.studyfriend.app.data.tts.TtsEngineMode
-import com.studyfriend.app.data.tts.TtsPlayer
 import com.studyfriend.app.data.tts.TtsState
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.mindmap.TreeText
@@ -893,44 +888,50 @@ private fun MemoryPane(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val app = context.applicationContext as StudyApp
-    val ttsEngine = remember { AndroidTtsEngine(app) }
-    val sherpaEngine = remember { SherpaTtsEngine(app) }
-    val edgeEngine = remember { EdgeTtsEngine(app) }
-    val tts = remember { TtsPlayer(ttsEngine, scope, sherpaEngine, edgeEngine) }
-    LaunchedEffect(Unit) {
-        val rate = app.settingsRepo.ttsRate()
-        ttsEngine.rate = rate
-        sherpaEngine.rate = rate
-        edgeEngine.rate = rate
-        edgeEngine.voice = app.settingsRepo.ttsEdgeVoice()
-        tts.mode = when (app.settingsRepo.ttsEngineMode()) {
-            SettingsRepository.TTS_ENGINE_LOCAL -> TtsEngineMode.LOCAL
-            SettingsRepository.TTS_ENGINE_EDGE -> TtsEngineMode.EDGE
-            else -> TtsEngineMode.SYSTEM
-        }
-    }
-    DisposableEffect(Unit) { onDispose { tts.shutdown() } }
-    // 引擎回调来自服务线程：快照写统一落主线程（同 runState 纪律）
-    val ttsState by produceState<TtsState>(TtsState.Idle) {
-        tts.state.collect { withContext(Dispatchers.Main) { value = it } }
-    }
-    val ttsNotice by produceState<String?>(null) {
-        tts.notice.collect { withContext(Dispatchers.Main) { value = it } }
-    }
+    val requestNotifyPermission = com.studyfriend.app.ui.components.rememberNotificationPermissionRequester()
+    LaunchedEffect(Unit) { app.refreshTtsConfig() }
+    val ttsState by app.ttsController.state.collectAsStateWithLifecycle()
+    val ttsNotice by app.ttsController.notice.collectAsStateWithLifecycle()
+    val ttsSession by app.ttsController.session.collectAsStateWithLifecycle()
+    val isThisMemory = ttsSession?.sourceKind == com.studyfriend.app.data.tts.TtsSourceKind.MEMORY_SUMMARY &&
+        ttsSession?.chapterId == asset.chapterId
 
     val renderMemoryBody: @Composable () -> Unit = {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            val busy = ttsState is TtsState.Speaking || ttsState is TtsState.Preparing
-            OutlinedButton(onClick = { tts.toggle(asset.memoryMd) }) {
+            val busy = isThisMemory && (ttsState is TtsState.Speaking || ttsState is TtsState.Preparing || ttsState is TtsState.Paused)
+            OutlinedButton(
+                onClick = {
+                    if (busy) {
+                        app.ttsController.stop()
+                    } else {
+                        requestNotifyPermission()
+                        scope.launch {
+                            app.refreshTtsConfig()
+                            val ch = withContext(Dispatchers.IO) { app.database.chapterDao().byIdOnce(asset.chapterId) }
+                            val b = ch?.bookId?.let { bid -> withContext(Dispatchers.IO) { app.database.bookDao().get(bid) } }
+                            app.ttsController.playMemory(
+                                bookId = ch?.bookId ?: 0L,
+                                bookTitle = b?.title.orEmpty(),
+                                chapterId = asset.chapterId,
+                                chapterTitle = ch?.title ?: "本章",
+                                memoryText = asset.memoryMd,
+                            )
+                        }
+                    }
+                },
+            ) {
                 Text(if (busy) "停止朗读" else "朗读记忆思路")
             }
-            when (val s = ttsState) {
-                is TtsState.Speaking -> Text("已读 ${s.sentenceIdx}/${s.total} 句", style = MaterialTheme.typography.bodySmall)
-                is TtsState.Error -> Text(s.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                else -> {}
+            if (isThisMemory) {
+                when (val s = ttsState) {
+                    is TtsState.Speaking -> Text("已读 ${s.sentenceIdx}/${s.total} 句", style = MaterialTheme.typography.bodySmall)
+                    is TtsState.Paused -> Text("已暂停 ${s.sentenceIdx}/${s.total} 句", style = MaterialTheme.typography.bodySmall)
+                    is TtsState.Error -> Text(s.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    else -> {}
+                }
             }
         }
-        if (ttsState is TtsState.Speaking || ttsState is TtsState.Preparing) {
+        if (isThisMemory && (ttsState is TtsState.Speaking || ttsState is TtsState.Preparing)) {
             ttsNotice?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

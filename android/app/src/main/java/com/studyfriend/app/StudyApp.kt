@@ -6,6 +6,9 @@ import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiGate
 import com.studyfriend.app.data.ai.ResilientSecretStore
 import com.studyfriend.app.data.ai.SecretStore
+import com.studyfriend.app.data.bg.AndroidLongTaskDriver
+import com.studyfriend.app.data.bg.LongTaskCoordinator
+import com.studyfriend.app.data.bg.NoOpForegroundServiceDriver
 import com.studyfriend.app.data.db.StudyDatabase
 import com.studyfriend.app.data.study.AiClientChatJsonFn
 import com.studyfriend.app.data.study.AiClientChatTextFn
@@ -15,18 +18,43 @@ import com.studyfriend.app.data.study.NoteRunner
 import com.studyfriend.app.data.study.OverviewRunner
 import com.studyfriend.app.data.study.RoughReadRunner
 import com.studyfriend.app.data.study.SummaryRunner
+import com.studyfriend.app.data.tts.AndroidAudioFocusManager
+import com.studyfriend.app.data.tts.AndroidNoisyMonitor
+import com.studyfriend.app.data.tts.AndroidTtsEngine
+import com.studyfriend.app.data.tts.AndroidTtsPlaybackServiceDriver
+import com.studyfriend.app.data.tts.EdgeTtsEngine
+import com.studyfriend.app.data.tts.NoOpAudioFocusController
+import com.studyfriend.app.data.tts.NoOpNoisyMonitor
+import com.studyfriend.app.data.tts.NoOpTtsPlaybackServiceDriver
+import com.studyfriend.app.data.tts.RoomChapterSourceLoader
+import com.studyfriend.app.data.tts.SherpaTtsEngine
+import com.studyfriend.app.data.tts.TtsEngineMode
+import com.studyfriend.app.data.tts.TtsPlaybackController
+import com.studyfriend.app.data.tts.TtsPlayer
 import com.studyfriend.app.data.vision.VisionScheduler
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 
 class StudyApp : Application() {
     @Volatile
     private var dbInitialized = false
+
+    @Volatile
+    private var longTaskInitialized = false
+
+    @Volatile
+    private var ttsInitialized = false
+
+    private val isRobolectricEnv: Boolean
+        get() = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
 
     val database: StudyDatabase by lazy {
         dbInitialized = true
@@ -63,6 +91,14 @@ class StudyApp : Application() {
 
     /** 设置仓库（无状态、读时解密）：双 Runner 与视觉后台 Worker 共享一份（质检 P2-5） */
     val settingsRepo: SettingsRepository by lazy { SettingsRepository(database, secretStore) }
+
+    /** 启动密钥审计发现跨机/重装后不可解密条目时的提示；用户点“知道了”后清空 */
+    private val _secretResetNotice = MutableStateFlow<String?>(null)
+    val secretResetNotice: StateFlow<String?> = _secretResetNotice.asStateFlow()
+
+    fun dismissSecretResetNotice() {
+        _secretResetNotice.value = null
+    }
 
     /** 全局唯一粗读任务管理：返回书架/换页不中断，start 前自动替换旧任务 */
     val roughReadRunner: RoughReadRunner by lazy {
@@ -110,6 +146,14 @@ class StudyApp : Application() {
         )
     }
 
+    /** 统一后台长任务保活协调器（第 4 期）：全书分析 / 一章到底 / OCR 导入共用单一 dataSync 前台服务 */
+    val longTaskCoordinator: LongTaskCoordinator by lazy {
+        longTaskInitialized = true
+        LongTaskCoordinator(
+            driver = if (isRobolectricEnv) NoOpForegroundServiceDriver else AndroidLongTaskDriver(applicationContext),
+        )
+    }
+
     /** 全局唯一一键分析任务（阅读体验轮）：逐章「粗读→讲解」自动推进，经 aiGate 互斥 */
     val bookAnalysisRunner: BookAnalysisRunner by lazy {
         BookAnalysisRunner(
@@ -120,6 +164,7 @@ class StudyApp : Application() {
             chatTextFn = AiClientChatTextFn,
             scope = appScope,
             gate = aiGate,
+            longTaskCoordinator = longTaskCoordinator,
         )
     }
 
@@ -133,6 +178,44 @@ class StudyApp : Application() {
             chatTextFn = AiClientChatTextFn,
             scope = appScope,
             gate = aiGate,
+            longTaskCoordinator = longTaskCoordinator,
+        )
+    }
+
+    private val androidTtsEngine: AndroidTtsEngine by lazy { AndroidTtsEngine(applicationContext) }
+    private val sherpaTtsEngine: SherpaTtsEngine by lazy { SherpaTtsEngine(applicationContext) }
+    private val edgeTtsEngine: EdgeTtsEngine by lazy { EdgeTtsEngine(applicationContext) }
+
+    /** 应用级听书协调器（第 4 期）：离开阅读页/锁屏继续朗读，接管 MediaSession/音频焦点/蓝牙断开 */
+    val ttsController: TtsPlaybackController by lazy {
+        ttsInitialized = true
+        val player = TtsPlayer(androidTtsEngine, appScope, sherpaTtsEngine, edgeTtsEngine)
+        val sandbox = isRobolectricEnv
+        TtsPlaybackController(
+            player = player,
+            scope = appScope,
+            audioFocus = if (sandbox) NoOpAudioFocusController else AndroidAudioFocusManager(applicationContext),
+            noisyMonitor = if (sandbox) NoOpNoisyMonitor else AndroidNoisyMonitor(applicationContext),
+            serviceDriver = if (sandbox) NoOpTtsPlaybackServiceDriver else AndroidTtsPlaybackServiceDriver(applicationContext),
+            chapterLoader = RoomChapterSourceLoader(database),
+        )
+    }
+
+    /** 将设置库中的朗读引擎、语速与 Edge 音色同步到应用级听书控制器 */
+    suspend fun refreshTtsConfig() {
+        val rate = settingsRepo.ttsRate()
+        val modeStr = settingsRepo.ttsEngineMode()
+        val voice = settingsRepo.ttsEdgeVoice()
+        androidTtsEngine.rate = rate
+        sherpaTtsEngine.rate = rate
+        edgeTtsEngine.rate = rate
+        edgeTtsEngine.voice = voice
+        ttsController.updateConfig(
+            when (modeStr) {
+                SettingsRepository.TTS_ENGINE_LOCAL -> TtsEngineMode.LOCAL
+                SettingsRepository.TTS_ENGINE_EDGE -> TtsEngineMode.EDGE
+                else -> TtsEngineMode.SYSTEM
+            },
         )
     }
 
@@ -166,6 +249,17 @@ class StudyApp : Application() {
         // 诊断日志（数据安全轮）：崩溃捕获 + AI 任务失败原因，filesDir/logs/ 滚动 7 天；
         // 设置页「导出诊断日志」可把最近几天合并发给 AI 排障。须在任何 Runner 启动前挂好
         com.studyfriend.app.data.DiagLog.install(this)
+        // 启动密钥审计：跨机恢复或重装导致 KeyStore 密钥重置时，仅清理永久不可解密条目并引导重填
+        appScope.launch(Dispatchers.IO) {
+            runCatching { settingsRepo.auditUnreadableSecrets() }
+                .onSuccess { cleaned ->
+                    if (cleaned > 0) {
+                        _secretResetNotice.value = "检测到本机加密密钥已重置（常见于换机或重装恢复），" +
+                            "已自动清理 $cleaned 项失效密钥配置，请重新填写 API Key 或同步密码。"
+                    }
+                }
+                .onFailure { com.studyfriend.app.data.DiagLog.e("Secret", "启动密钥审计失败", it) }
+        }
         // 视觉后台队列断点续跑（OPT-F）：进程死亡/设备重启后，把仍有 PENDING 页的书
         // 重新挂上 WorkManager（KEEP 不打断在跑的任务；WorkManager 自身持久化是主保障）
         appScope.launch {
@@ -186,6 +280,12 @@ class StudyApp : Application() {
     }
 
     override fun onTerminate() {
+        if (ttsInitialized) {
+            runCatching { ttsController.shutdown() }
+        }
+        if (longTaskInitialized) {
+            runCatching { longTaskCoordinator.cancel(null) }
+        }
         appScope.cancel()
         if (dbInitialized) {
             runCatching { database.close() }

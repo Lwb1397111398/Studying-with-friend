@@ -139,6 +139,8 @@ dependencies {
     // Edge 在线朗读（TTS 三模式之「Edge 在线」）：Edge 浏览器「大声朗读」走 WebSocket 协议，
     // java.net.http 要 API 34+，minSdk 26 只能用 OkHttp 的 WebSocket 客户端
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 第 4 期标准锁屏听书：MediaSessionCompat 与 NotificationCompat.MediaStyle 轻量化媒控支持
+    implementation("androidx.media:media:1.7.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")

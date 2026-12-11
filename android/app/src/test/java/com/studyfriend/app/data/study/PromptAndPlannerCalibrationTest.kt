@@ -28,9 +28,13 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class PromptAndPlannerCalibrationTest {
 
+    private val dbExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     private fun ctx(): Context = ApplicationProvider.getApplicationContext()
 
     private fun db(): StudyDatabase = Room.inMemoryDatabaseBuilder(ctx(), StudyDatabase::class.java)
+        .setQueryExecutor(dbExecutor)
+        .setTransactionExecutor(dbExecutor)
         .allowMainThreadQueries()
         .build()
 
@@ -80,19 +84,19 @@ class PromptAndPlannerCalibrationTest {
                 ),
             )
 
-            var callCount = 0
-            val seenSystems = mutableListOf<String>()
+            val callCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val seenSystems = java.util.Collections.synchronizedList(mutableListOf<String>())
             val planner = NotePlanner(
                 db = d,
                 context = ctx(),
                 settings = settings,
                 chatTextFn = object : ChatTextFn {
                     override suspend fun invoke(req: ChatRequest, onDelta: (String) -> Unit): String {
-                        callCount++
+                        val n = callCount.incrementAndGet()
                         seenSystems += req.messages.first().content
                         return """
-                        <标题>〔第${callCount}段〕测试</标题>
-                        <讲解>讲解正文第 $callCount 次生成。</讲解>
+                        <标题>〔第${n}段〕测试</标题>
+                        <讲解>讲解正文第 $n 次生成。</讲解>
                         <要点>- 要点</要点>
                         """.trimIndent()
                     }
@@ -101,12 +105,12 @@ class PromptAndPlannerCalibrationTest {
 
             // 首次生成两段均生成
             val out1 = planner.run(chId)
-            assertEquals(2, callCount)
+            assertEquals(2, callCount.get())
             assertEquals(2, out1.generated)
-            assertTrue("应路由 STEM 提示词", seenSystems.all { it.contains("理工") })
+            assertTrue("应路由 STEM 提示词", synchronized(seenSystems) { seenSystems.all { it.contains("理工") } })
 
             // 只在第二段加一条批注 -> 再跑非强制生成，只应重算第二段，第一段命中缓存跳过！
-            callCount = 0
+            callCount.set(0)
             d.paraMemoDao().insert(
                 ParaMemoEntity(
                     bookId = bId, chapterId = chId, paraId = pIds[1], paraIdx = 1,
@@ -114,7 +118,7 @@ class PromptAndPlannerCalibrationTest {
                 ),
             )
             val out2 = planner.run(chId)
-            assertEquals("只应重算含批注的第 2 单元，不得雪崩第 1 单元", 1, callCount)
+            assertEquals("只应重算含批注的第 2 单元，不得雪崩第 1 单元", 1, callCount.get())
             assertEquals(1, out2.generated)
         } finally {
             d.close()

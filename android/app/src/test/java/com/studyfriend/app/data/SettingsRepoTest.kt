@@ -2,6 +2,9 @@ package com.studyfriend.app.data
 
 import androidx.test.core.app.ApplicationProvider
 import com.studyfriend.app.data.ai.FakeSecretStore
+import com.studyfriend.app.data.ai.SecretCryptoException
+import com.studyfriend.app.data.ai.SecretStore
+import com.studyfriend.app.data.ai.SoftwareKeyFileStore
 import com.studyfriend.app.data.db.SettingEntity
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.runBlocking
@@ -382,6 +385,97 @@ class SettingsRepoTest {
             assertEquals(9.6, resolved.outputPricePerMillion, 1e-9)
         } finally {
             database.close()
+        }
+    }
+
+    @Test
+    fun decrypt_permanentFailure_deletesAllEncKeys() = runBlocking {
+        val database = db()
+        val repo = SettingsRepository(database, FakeSecretStore(failDecrypt = true, permanentFailure = true))
+        try {
+            database.settingDao().upsert(SettingEntity("llm_key_p1_enc", "dead-p1"))
+            database.settingDao().upsert(SettingEntity(SettingsRepository.KEY_GITHUB_TOKEN_ENC, "dead-gh"))
+            database.settingDao().upsert(SettingEntity("webdav_password_enc", "dead-wd"))
+
+            assertNull(repo.decryptProfileKeyOrNull("p1"))
+            assertNull(repo.decryptGithubTokenOrNull())
+            assertNull(repo.decryptWebDavPasswordOrNull())
+
+            assertNull(database.settingDao().get("llm_key_p1_enc"))
+            assertNull(database.settingDao().get(SettingsRepository.KEY_GITHUB_TOKEN_ENC))
+            assertNull(database.settingDao().get("webdav_password_enc"))
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun decrypt_transientFailure_preservesAllEncKeys() = runBlocking {
+        val database = db()
+        val repo = SettingsRepository(database, FakeSecretStore(failDecrypt = true, permanentFailure = false))
+        try {
+            database.settingDao().upsert(SettingEntity("llm_key_p1_enc", "temp-p1"))
+            database.settingDao().upsert(SettingEntity(SettingsRepository.KEY_GITHUB_TOKEN_ENC, "temp-gh"))
+            database.settingDao().upsert(SettingEntity("webdav_password_enc", "temp-wd"))
+
+            assertNull(repo.decryptProfileKeyOrNull("p1"))
+            assertNull(repo.decryptGithubTokenOrNull())
+            assertNull(repo.decryptWebDavPasswordOrNull())
+
+            assertEquals("temp-p1", database.settingDao().get("llm_key_p1_enc")?.value)
+            assertEquals("temp-gh", database.settingDao().get(SettingsRepository.KEY_GITHUB_TOKEN_ENC)?.value)
+            assertEquals("temp-wd", database.settingDao().get("webdav_password_enc")?.value)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun auditUnreadableSecrets_cleansPermanentAndCorrupt_keepsValidAndPlain() = runBlocking {
+        val database = db()
+        val selectiveStore = object : SecretStore {
+            override fun encrypt(plain: String): String = plain
+            override fun decrypt(payload: String): String = when (payload) {
+                "VALID_CIPHER" -> "sk-valid"
+                "TEMP_CIPHER" -> throw SecretCryptoException("系统忙", permanent = false)
+                else -> throw SecretCryptoException("密钥已丢失", permanent = true)
+            }
+        }
+        val repo = SettingsRepository(database, selectiveStore)
+        try {
+            database.settingDao().upsert(SettingEntity("llm_key_ok_enc", "VALID_CIPHER"))
+            database.settingDao().upsert(SettingEntity("llm_key_temp_enc", "TEMP_CIPHER"))
+            database.settingDao().upsert(SettingEntity("llm_key_dead_enc", "PERM_CIPHER"))
+            database.settingDao().upsert(SettingEntity(SettingsRepository.KEY_GITHUB_TOKEN_ENC, "s1:!!!not-base64!!!"))
+            database.settingDao().upsert(SettingEntity("webdav_password_enc", "   "))
+            database.settingDao().upsert(SettingEntity("api_base", "https://example.com/v1"))
+
+            val cleaned = repo.auditUnreadableSecrets()
+            assertEquals(3, cleaned)
+
+            assertEquals("VALID_CIPHER", database.settingDao().get("llm_key_ok_enc")?.value)
+            assertEquals("TEMP_CIPHER", database.settingDao().get("llm_key_temp_enc")?.value)
+            assertEquals("https://example.com/v1", database.settingDao().get("api_base")?.value)
+            assertNull(database.settingDao().get("llm_key_dead_enc"))
+            assertNull(database.settingDao().get(SettingsRepository.KEY_GITHUB_TOKEN_ENC))
+            assertNull(database.settingDao().get("webdav_password_enc"))
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun softwareKeyFileStore_missingKeyFile_throwsPermanentWithoutCreatingFile() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val keyFile = java.io.File(ctx.noBackupFilesDir, "secret_key.bin")
+        keyFile.delete()
+        val store = SoftwareKeyFileStore(ctx)
+        try {
+            store.decrypt("AAAA")
+            org.junit.Assert.fail("缺失密钥文件应抛 SecretCryptoException")
+        } catch (e: SecretCryptoException) {
+            assertTrue(e.permanent)
+            assertFalse("解密失败路径不得顺手新建 secret_key.bin", keyFile.exists())
         }
     }
 

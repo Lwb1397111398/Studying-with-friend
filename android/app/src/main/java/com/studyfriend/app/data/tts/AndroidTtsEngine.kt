@@ -53,6 +53,8 @@ class AndroidTtsEngine(private val context: Context) : TtsEngine {
             return "系统朗读引擎初始化超时，请到系统设置检查「文字转语音（TTS）」"
         }
         if (status != TextToSpeech.SUCCESS) {
+            runCatching { tts?.shutdown() }
+            tts = null
             return "系统朗读引擎初始化失败（$status），请到系统设置检查「文字转语音（TTS）」"
         }
         val engine = tts

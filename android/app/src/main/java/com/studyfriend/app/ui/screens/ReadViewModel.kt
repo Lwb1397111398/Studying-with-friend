@@ -29,14 +29,10 @@ import com.studyfriend.app.data.study.ParaIdsCodec
 import com.studyfriend.app.data.study.RoughRunState
 import com.studyfriend.app.data.study.SummaryPlanner
 import com.studyfriend.app.data.study.enumerateUnits
-import com.studyfriend.app.data.tts.AndroidTtsEngine
-import com.studyfriend.app.data.tts.EdgeTtsEngine
-import com.studyfriend.app.data.tts.SherpaTtsEngine
-import com.studyfriend.app.data.tts.TtsEngineMode
-import com.studyfriend.app.data.tts.TtsPlayer
+import com.studyfriend.app.data.tts.TtsParaItem
+import com.studyfriend.app.data.tts.TtsSession
+import com.studyfriend.app.data.tts.TtsSourceKind
 import com.studyfriend.app.data.tts.TtsState
-import com.studyfriend.app.data.tts.sentenceToParaIndex
-import com.studyfriend.app.data.tts.ttsSliceFrom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.SharingStarted
@@ -171,21 +167,14 @@ internal class ReadViewModel(
     var showDoubtBatch by mutableStateOf(false)
         private set
 
-    // ---- 正文听书 TTS 控制 ----
-    private val ttsEngine = AndroidTtsEngine(app)
-    private val sherpaEngine = SherpaTtsEngine(app)
-    private val edgeEngine = EdgeTtsEngine(app)
-    val ttsPlayer = TtsPlayer(ttsEngine, viewModelScope, sherpaEngine, edgeEngine)
-
-    var ttsState by mutableStateOf<TtsState>(TtsState.Idle)
+    // ---- 正文听书 TTS 控制（委托应用级 TtsPlaybackController） ----
+    var ttsState by mutableStateOf<TtsState>(app.ttsController.state.value)
         private set
-    var ttsNotice by mutableStateOf<String?>(null)
+    var ttsNotice by mutableStateOf<String?>(app.ttsController.notice.value)
+        private set
+    var ttsSession by mutableStateOf<TtsSession?>(app.ttsController.session.value)
         private set
     var ttsParaId by mutableStateOf<Long?>(null)
-        private set
-    var ttsParaCounts by mutableStateOf(listOf<Int>())
-        private set
-    var ttsParaIds by mutableStateOf(listOf<Long>())
         private set
 
     private var lastMarkedBookId: Long? = null
@@ -195,17 +184,7 @@ internal class ReadViewModel(
             readFontSize = settings.readFontSize()
             readLineHeight = settings.readLineHeight()
             readBrightness = settings.readBrightness()
-
-            val rate = settings.ttsRate()
-            ttsEngine.rate = rate
-            sherpaEngine.rate = rate
-            edgeEngine.rate = rate
-            edgeEngine.voice = settings.ttsEdgeVoice()
-            ttsPlayer.mode = when (settings.ttsEngineMode()) {
-                SettingsRepository.TTS_ENGINE_LOCAL -> TtsEngineMode.LOCAL
-                SettingsRepository.TTS_ENGINE_EDGE -> TtsEngineMode.EDGE
-                else -> TtsEngineMode.SYSTEM
-            }
+            app.refreshTtsConfig()
         }
         viewModelScope.launch {
             bookIdFlow.collect { bid ->
@@ -236,8 +215,22 @@ internal class ReadViewModel(
         viewModelScope.launch { app.noteRunner.state.collect { noteState = it } }
         viewModelScope.launch { app.aiGate.label.collect { gateLabel = it } }
         viewModelScope.launch { app.chapterAnalysisRunner.state.collect { chapterAnalysisState = it } }
-        viewModelScope.launch { ttsPlayer.state.collect { ttsState = it } }
-        viewModelScope.launch { ttsPlayer.notice.collect { ttsNotice = it } }
+        viewModelScope.launch { app.ttsController.state.collect { ttsState = it } }
+        viewModelScope.launch { app.ttsController.notice.collect { ttsNotice = it } }
+        viewModelScope.launch {
+            app.ttsController.session.collect { s ->
+                ttsSession = s
+                if (s?.sourceKind != TtsSourceKind.CHAPTER_BODY || s.chapterId != chapterId) {
+                    ttsParaId = null
+                }
+            }
+        }
+        viewModelScope.launch {
+            app.ttsController.activeParaId.collect { pid ->
+                val s = app.ttsController.session.value
+                ttsParaId = if (s?.sourceKind == TtsSourceKind.CHAPTER_BODY && s.chapterId == chapterId) pid else null
+            }
+        }
     }
 
     // ---- 衍生状态辅助 ----
@@ -471,52 +464,43 @@ internal class ReadViewModel(
     // ---- TTS 正文听书控制 ----
     fun startTtsFrom(ttsParagraphs: List<ParagraphEntity>, startIdx: Int) {
         if (ttsParagraphs.isEmpty()) return
-        ttsPlayer.stop()
-        ttsParaId = null
-        val slice = ttsSliceFrom(ttsParagraphs.map { it.text }, ttsParagraphs.map { it.id }, startIdx)
-        ttsParaCounts = slice.paraCounts
-        ttsParaIds = slice.paraIds
-        ttsPlayer.toggle(slice.text)
+        val items = ttsParagraphs.map { TtsParaItem(it.id, it.idx, it.text) }
+        viewModelScope.launch {
+            app.refreshTtsConfig()
+            val ch = chapter.value ?: withContext(Dispatchers.IO) { db.chapterDao().byIdOnce(chapterId) }
+            val bid = ch?.bookId ?: 0L
+            val bTitle = bookTitle.ifBlank {
+                if (bid > 0L) withContext(Dispatchers.IO) { db.bookDao().get(bid)?.title.orEmpty() } else ""
+            }
+            app.ttsController.playChapterFrom(
+                bookId = bid,
+                bookTitle = bTitle,
+                chapterId = chapterId,
+                chapterTitle = ch?.title.orEmpty(),
+                paragraphs = items,
+                startIdx = startIdx,
+            )
+        }
     }
 
     fun toggleTts(ttsParagraphs: List<ParagraphEntity>) {
         when (ttsState) {
             is TtsState.Speaking, is TtsState.Preparing -> stopTts()
-            is TtsState.Paused -> ttsPlayer.resume()
+            is TtsState.Paused -> app.ttsController.resume()
             else -> startTtsFrom(ttsParagraphs, 0)
         }
     }
 
-    fun jumpTts(ttsParagraphs: List<ParagraphEntity>, delta: Int) {
-        val cur = ttsParaId ?: return
-        val global = ttsParagraphs.indexOfFirst { it.id == cur }
-        if (global < 0) return
-        startTtsFrom(ttsParagraphs, (global + delta).coerceIn(0, ttsParagraphs.size - 1))
+    fun jumpTts(delta: Int) {
+        app.ttsController.jumpParagraph(delta)
     }
 
     fun pauseOrResumeTts() {
-        when (ttsState) {
-            is TtsState.Speaking, is TtsState.Preparing -> ttsPlayer.pause()
-            is TtsState.Paused -> ttsPlayer.resume()
-            else -> Unit
-        }
+        app.ttsController.togglePlayPause()
     }
 
     fun stopTts() {
-        ttsPlayer.stop()
-        ttsParaId = null
-    }
-
-    fun resolveSpeakingParaId(sentenceIdx: Int): Long? {
-        val paraPos = sentenceToParaIndex(ttsParaCounts, sentenceIdx)
-        val pid = ttsParaIds.getOrNull(paraPos) ?: return null
-        ttsParaId = pid
-        return pid
-    }
-
-    override fun onCleared() {
-        ttsPlayer.shutdown()
-        super.onCleared()
+        app.ttsController.stop()
     }
 
     companion object {

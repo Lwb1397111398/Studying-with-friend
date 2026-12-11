@@ -102,6 +102,8 @@ fun ModelsScreen(vm: ModelsViewModel, onBack: () -> Unit) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
 
+                SecretResetNoticeBanner()
+
                 ProfileCard(vm)
                 AssignCard(vm)
                 OcrCard(vm)

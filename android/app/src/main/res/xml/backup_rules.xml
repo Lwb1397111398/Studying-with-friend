@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 第 4 期数据安全修正：禁用系统自动备份与厂商迁移夹带，避免 AndroidKeyStore 绑定的 _enc 密文及本地大文件跨机失效或残留 -->
 <full-backup-content>
-    <exclude domain="root" path="no_backup/secret_key.bin" />
+    <exclude domain="database" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="root" path="no_backup" />
 </full-backup-content>

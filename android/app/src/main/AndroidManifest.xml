@@ -16,18 +16,21 @@
         </intent>
     </queries>
 
-    <!-- 视觉转写前台服务（R3）：Worker 前台化规避 JobScheduler 10 分钟超时
-         （超时被杀每次记一笔，24h 窗口超 10 次配额耗尽、调度全停——实测实录） -->
+    <!-- 视觉转写与第 4 期长任务/听书前台服务权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- largeHeap（r12-P0-4）：630 页大书导入时 PDFBox 对象图 + 全量文本结构贴线
          192MB growth limit 飞行，五跑真机 java.lang.OutOfMemoryError 崩溃实证；
          申请后 Java heap 上限升至 576MB，消除「同一 APK 时崩时不崩」的随机性 -->
+    <!-- 第 4 期 allowBackup=false：数据库含 AndroidKeyStore 绑定的 _enc 密文且本地模型/插图百兆级，
+         关闭系统自动备份/ADB 迁移（换机走流式 ZIP 备份或 WebDAV），防止跨机密钥不可解静默失效 -->
     <application
         android:name=".StudyApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:largeHeap="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -67,6 +70,22 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
+
+        <!-- 第 4 期长任务后台保活（全书分析 / 一章到底 / OCR 导入统一 dataSync 前台服务） -->
+        <service
+            android:name=".data.bg.LongTaskForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <receiver
+            android:name=".data.bg.LongTaskActionReceiver"
+            android:exported="false" />
+
+        <!-- 第 4 期标准锁屏听书（mediaPlayback 前台服务 + MediaSession 媒控） -->
+        <service
+            android:name=".data.tts.TtsPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- 应用自更新（M7）：把缓存目录里下载好的 APK 安全地共享给系统安装程序 -->
         <provider

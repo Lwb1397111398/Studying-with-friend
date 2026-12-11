@@ -157,7 +157,7 @@ class SettingsRepository(
         )
     }
 
-    /** 解档案 Key 明文：解密失败返回 null 保留密文；仅结构性损坏删除（与旧 Key 同策略，OPT-A） */
+    /** 解档案 Key 明文：暂态失败保留密文；结构性损坏或永久密钥失效（跨机恢复/KeyStore 重置）删除密文 */
     suspend fun decryptProfileKeyOrNull(id: String): String? {
         val name = profileKeyName(id)
         val payload = db.settingDao().get(name)?.value ?: return null
@@ -168,6 +168,10 @@ class SettingsRepository(
         return try {
             store.decrypt(payload)
         } catch (e: SecretCryptoException) {
+            if (e.permanent) {
+                DiagLog.w("Secret", "清理不可解密档案密钥 $name：${e.message}")
+                db.settingDao().delete(name)
+            }
             null
         }
     }
@@ -527,7 +531,7 @@ class SettingsRepository(
         db.settingDao().delete(KEY_GITHUB_TOKEN_ENC)
     }
 
-    /** 解出 GitHub 令牌：解密失败返回 null 且不删密文（逻辑同 AI Key，仅结构性损坏才删） */
+    /** 解出 GitHub 令牌：暂态失败保留密文，结构损坏或永久失效清理 */
     suspend fun decryptGithubTokenOrNull(): String? {
         val payload = db.settingDao().get(KEY_GITHUB_TOKEN_ENC)?.value ?: return null
         if (isStructurallyCorrupt(payload)) {
@@ -537,6 +541,10 @@ class SettingsRepository(
         return try {
             store.decrypt(payload)
         } catch (e: SecretCryptoException) {
+            if (e.permanent) {
+                DiagLog.w("Secret", "清理不可解密 GitHub Token：${e.message}")
+                db.settingDao().delete(KEY_GITHUB_TOKEN_ENC)
+            }
             null
         }
     }
@@ -592,7 +600,7 @@ class SettingsRepository(
         }
     }
 
-    /** 解出 WebDAV 应用密码：解密失败返回 null 且保留密文；仅结构性损坏时删除 */
+    /** 解出 WebDAV 应用密码：暂态失败保留密文；结构性损坏或永久密钥失效时删除 */
     suspend fun decryptWebDavPasswordOrNull(): String? {
         val payload = db.settingDao().get(KEY_WEBDAV_PASS_ENC)?.value ?: return null
         if (isStructurallyCorrupt(payload)) {
@@ -602,8 +610,44 @@ class SettingsRepository(
         return try {
             store.decrypt(payload)
         } catch (e: SecretCryptoException) {
+            if (e.permanent) {
+                DiagLog.w("Secret", "清理不可解密 WebDAV 密码：${e.message}")
+                db.settingDao().delete(KEY_WEBDAV_PASS_ENC)
+            }
             null
         }
+    }
+
+    /**
+     * 启动审计（第 4 期跨机迁移兜底）：逐条探测所有 `*_enc` 键，仅在空白、结构损坏或确认为
+     * `SecretCryptoException(permanent = true)`（本机密钥已重置/文件丢失）时清理并返回清理条数，
+     * 暂态系统抖动不会误删用户密钥。
+     */
+    suspend fun auditUnreadableSecrets(): Int {
+        val encEntries = db.backupDao().allSettings()
+            .filter { it.key.endsWith(BackupManager.SETTING_ENC_SUFFIX) }
+        var cleaned = 0
+        for (entry in encEntries) {
+            val payload = entry.value
+            val shouldDelete = if (payload.isBlank() || isStructurallyCorrupt(payload)) {
+                true
+            } else {
+                try {
+                    store.decrypt(payload)
+                    false
+                } catch (e: SecretCryptoException) {
+                    e.permanent
+                }
+            }
+            if (shouldDelete) {
+                db.settingDao().delete(entry.key)
+                cleaned++
+            }
+        }
+        if (cleaned > 0) {
+            DiagLog.w("Secret", "启动审计已清理 $cleaned 项跨机失效加密键，已引导用户重填")
+        }
+        return cleaned
     }
 
     suspend fun clearWebDavPassword() {

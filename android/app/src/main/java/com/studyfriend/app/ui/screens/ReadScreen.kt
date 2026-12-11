@@ -115,6 +115,7 @@ import com.studyfriend.app.data.study.NoteRunState
 import com.studyfriend.app.data.study.ParaIdsCodec
 import com.studyfriend.app.data.study.QuickQa
 import com.studyfriend.app.data.study.enumerateUnits
+import com.studyfriend.app.data.tts.TtsSourceKind
 import com.studyfriend.app.data.tts.TtsState
 import com.studyfriend.app.ui.components.DoubtBatchDialog
 import com.studyfriend.app.ui.theme.AdaptiveDimens
@@ -212,10 +213,13 @@ fun ReadScreen(
     val hasCurrentSummary = remember(chapterAsset) { vm.hasCurrentSummary(chapterAsset) }
     val hasMindmap = !chapterAsset?.mindmapTree.isNullOrBlank() || !chapterAsset?.mindmapJson.isNullOrBlank()
     val scope = rememberCoroutineScope()
+    val requestNotifyPermission = com.studyfriend.app.ui.components.rememberNotificationPermissionRequester()
 
-    // 换章/离开阅读页即停止朗读（不依赖 ViewModel.onCleared 延迟）
-    DisposableEffect(chapterId) {
-        onDispose { vm.stopTts() }
+    // 章尾自动连播切到下一章时，平滑跟随翻开新章（不绑定当前页面销毁生命周期，离开/息屏继续播）
+    LaunchedEffect(chapterId) {
+        app.ttsController.autoChapterSwitch.collect { nextCid ->
+            if (nextCid != chapterId) onOpenChapter(nextCid, -1L)
+        }
     }
 
     // 屏幕常亮与亮度覆写
@@ -427,7 +431,12 @@ fun ReadScreen(
                                     ttsActive = vm.ttsState is TtsState.Speaking || vm.ttsState is TtsState.Preparing || vm.ttsState is TtsState.Paused,
                                     ttsPaused = vm.ttsState is TtsState.Paused,
                                     ttsAvailable = ttsParagraphs.isNotEmpty(),
-                                    onToggleTts = { vm.toggleTts(ttsParagraphs) },
+                                    onToggleTts = {
+                                        if (vm.ttsState is TtsState.Idle || vm.ttsState is TtsState.Error) {
+                                            requestNotifyPermission()
+                                        }
+                                        vm.toggleTts(ttsParagraphs)
+                                    },
                                     onStart = { vm.startRoughRead(force = false) },
                                     onForce = { vm.startRoughRead(force = true) },
                                     onMerge = { vm.mergeRoughRead() },
@@ -438,7 +447,10 @@ fun ReadScreen(
                                     onMarkDone = { vm.markChapterDone() },
                                     onOpenSettings = onOpenSettings,
                                     onOpenSummary = onOpenSummary,
-                                    onChapterStart = { vm.startChapterAnalysis() },
+                                    onChapterStart = {
+                                        requestNotifyPermission()
+                                        vm.startChapterAnalysis()
+                                    },
                                     onChapterStop = { vm.stopChapterAnalysis() },
                                     onChapterClear = { vm.clearChapterAnalysis() },
                                     onOpenMindmap = onOpenSummaryMindmap,
@@ -599,9 +611,8 @@ fun ReadScreen(
                                 }
                         }
 
-                        LaunchedEffect(vm.ttsState, vm.ttsParaCounts) {
-                            val s = vm.ttsState as? TtsState.Speaking ?: return@LaunchedEffect
-                            val pid = vm.resolveSpeakingParaId(s.sentenceIdx) ?: return@LaunchedEffect
+                        LaunchedEffect(vm.ttsParaId) {
+                            val pid = vm.ttsParaId ?: return@LaunchedEffect
                             val rowIdx = rows.indexOfFirst { it is ReadRow.Para && it.p.id == pid }
                             if (rowIdx >= 0) {
                                 val itemIdx = rowIdx + extraHeadItemsLatest
@@ -833,7 +844,7 @@ fun ReadScreen(
                                                 Modifier.padding(start = 4.dp, end = 12.dp, top = 2.dp, bottom = 2.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                IconButton(onClick = { vm.jumpTts(ttsParagraphs, -1) }, modifier = Modifier.size(36.dp)) {
+                                                IconButton(onClick = { vm.jumpTts(-1) }, modifier = Modifier.size(36.dp)) {
                                                     TtsPrevParaGlyph(tint = MaterialTheme.colorScheme.primary)
                                                 }
                                                 IconButton(
@@ -855,7 +866,7 @@ fun ReadScreen(
                                                         TtsPauseGlyph(tint = MaterialTheme.colorScheme.primary)
                                                     }
                                                 }
-                                                IconButton(onClick = { vm.jumpTts(ttsParagraphs, 1) }, modifier = Modifier.size(36.dp)) {
+                                                IconButton(onClick = { vm.jumpTts(1) }, modifier = Modifier.size(36.dp)) {
                                                     TtsNextParaGlyph(tint = MaterialTheme.colorScheme.primary)
                                                 }
                                                 IconButton(
@@ -866,8 +877,16 @@ fun ReadScreen(
                                                 ) {
                                                     TtsStopGlyph(tint = MaterialTheme.colorScheme.primary)
                                                 }
+                                                val otherChapterHint = vm.ttsSession
+                                                    ?.takeIf {
+                                                        it.sourceKind == TtsSourceKind.CHAPTER_BODY &&
+                                                            it.chapterId != chapterId &&
+                                                            it.chapterTitle.isNotBlank()
+                                                    }
+                                                    ?.let { "正在朗读：${it.chapterTitle} · " }
+                                                    .orEmpty()
                                                 Text(
-                                                    when (val s = ttsUi) {
+                                                    otherChapterHint + when (val s = ttsUi) {
                                                         is TtsState.Speaking -> "句 ${s.sentenceIdx + 1}/${s.total}"
                                                         is TtsState.Paused -> "已暂停 ${s.sentenceIdx + 1}/${s.total}"
                                                         else -> "正在准备…"
@@ -1069,6 +1088,7 @@ fun ReadScreen(
                                     onSpeakFrom = {
                                         val idx = ttsParagraphs.indexOfFirst { it.id == sel.paraId }
                                         if (idx >= 0) {
+                                            requestNotifyPermission()
                                             vm.updateSelection(null)
                                             vm.startTtsFrom(ttsParagraphs, idx)
                                         }

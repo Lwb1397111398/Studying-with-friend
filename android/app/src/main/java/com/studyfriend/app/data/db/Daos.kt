@@ -677,7 +677,31 @@ interface BackupDao {
     @Query("SELECT * FROM reading_stats ORDER BY bookId, day")
     suspend fun allReadingStats(): List<ReadingStatEntity>
 
-    // ---- 清空（子先父后；figures/vision_queue 不在备份里，但同属「整库替换」语义一并清） ----
+    @Query("SELECT * FROM review_log ORDER BY id")
+    suspend fun allReviewLogs(): List<ReviewLogEntity>
+
+    @Query("SELECT * FROM figures ORDER BY id")
+    suspend fun allFigures(): List<FigureEntity>
+
+    // ---- 第 4 期流式 ZIP 备份分批游标读（避免大书库全量进内存） ----
+    @Query("SELECT * FROM paragraphs WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun paragraphsBatch(afterId: Long, limit: Int): List<ParagraphEntity>
+
+    @Query("SELECT * FROM para_notes WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun paraNotesBatch(afterId: Long, limit: Int): List<ParaNoteEntity>
+
+    @Query("SELECT * FROM chapter_assets WHERE chapterId > :afterChapterId ORDER BY chapterId LIMIT :limit")
+    suspend fun chapterAssetsBatch(afterChapterId: Long, limit: Int): List<ChapterAssetEntity>
+
+    @Query("SELECT * FROM review_log WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun reviewLogsBatch(afterId: Long, limit: Int): List<ReviewLogEntity>
+
+    @Query("SELECT * FROM figures WHERE id > :afterId ORDER BY id LIMIT :limit")
+    suspend fun figuresBatch(afterId: Long, limit: Int): List<FigureEntity>
+
+    // ---- 清空（子先父后；figures/vision_queue 不在 v1 备份里，v2 可选带入 figures/review_log） ----
+    @Query("DELETE FROM review_log")
+    suspend fun clearReviewLogs()
     @Query("DELETE FROM paragraphs")
     suspend fun clearParagraphs()
 
@@ -756,6 +780,12 @@ interface BackupDao {
 
     @Insert
     suspend fun insertSettings(settings: List<SettingEntity>)
+
+    @Insert
+    suspend fun insertReviewLogs(logs: List<ReviewLogEntity>)
+
+    @Insert
+    suspend fun insertFigures(figures: List<FigureEntity>)
 }
 
 // ============ 阅读统计（体验增量轮） ============

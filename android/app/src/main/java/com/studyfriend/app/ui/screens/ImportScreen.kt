@@ -72,6 +72,7 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
     ) { uri ->
         if (uri != null) vm.loadFile(uri)
     }
+    val requestNotifyPermission = com.studyfriend.app.ui.components.rememberNotificationPermissionRequester()
 
     // 批B：导入页可见性上报——OCR 期间用户可离开（识别在应用级 VM 继续跑），
     // VM 据此在「识别完成且人不在」时发召回通知。屏幕常亮职责上移 AppNav
@@ -160,6 +161,7 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(onClick = {
+                        requestNotifyPermission()
                         pickFile.launch(
                             arrayOf(
                                 "text/*",
@@ -243,10 +245,10 @@ fun ImportScreen(vm: ImportViewModel, onNext: () -> Unit) {
                         }
                         TextButton(onClick = { vm.cancelImport() }) { Text("取消") }
                     }
-                    // 批B：识别期间可以离开——VM 是应用级，回书架/逛别处识别继续，完成有通知
+                    // 批B & 第4期：已接入 dataSync 前台服务保活，切后台或锁屏仍可继续并在通知栏展示进度与停止
                     if (phase?.contains("本地文字识别") == true || phase?.contains("识别书的开头结构") == true) {
                         Text(
-                            "识别要几十分钟：可以先去书架逛逛，识别会继续，完成后通知你（请保持应用在前台）",
+                            "识别要几十分钟：已开启后台保活，可切出或锁屏等待，完成后会通知你（也可在通知栏点停止）",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary,
                         )

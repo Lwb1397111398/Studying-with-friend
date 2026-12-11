@@ -4,6 +4,8 @@ import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.bg.LongTaskCoordinator
+import com.studyfriend.app.data.bg.LongTaskKind
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -66,9 +68,13 @@ class BookAnalysisRunner(
     private val chatTextFn: ChatTextFn,
     scope: CoroutineScope,
     gate: AiGate = AiGate(),
+    private val longTaskCoordinator: LongTaskCoordinator? = null,
 ) : AiTaskRunner<BookAnalysisState>(gate, scope) {
 
     override val gateLabel = "全书分析"
+
+    @Volatile
+    private var activeBookTitle: String = ""
 
     private val _state = MutableStateFlow<BookAnalysisState>(BookAnalysisState.Idle)
     val state: StateFlow<BookAnalysisState> = _state.asStateFlow()
@@ -79,6 +85,26 @@ class BookAnalysisRunner(
     override fun queuedState(id: Long): BookAnalysisState = BookAnalysisState.Queued(id)
     override fun failureState(id: Long, message: String, keyIssue: Boolean) =
         BookAnalysisState.Failed(id, message, keyIssue)
+
+    override fun onTaskCancelled(id: Long) {
+        longTaskCoordinator?.complete(
+            kind = LongTaskKind.BOOK_ANALYSIS,
+            title = "《${activeBookTitle.ifBlank { "书籍" }}》全书分析已停止",
+            message = "已完成部分已保存，随时可继续",
+            isError = false,
+            notifyCompletion = false,
+        )
+    }
+
+    override fun onTaskFailed(id: Long, message: String) {
+        longTaskCoordinator?.complete(
+            kind = LongTaskKind.BOOK_ANALYSIS,
+            title = "《${activeBookTitle.ifBlank { "书籍" }}》全书分析失败",
+            message = message,
+            isError = true,
+            notifyCompletion = true,
+        )
+    }
 
     /** 启动全书分析（force=false：已分析章零调用跳过，重跑即续跑不烧钱） */
     fun start(bookId: Long) = launchTask(bookId, "全书分析启动失败") { runBook(bookId) }
@@ -94,9 +120,15 @@ class BookAnalysisRunner(
 
     private suspend fun runBook(bookId: Long): BookAnalysisState {
         currentCoroutineContext().ensureActive()
+        val bookTitle = db.bookDao().get(bookId)?.title.orEmpty().ifBlank { "书籍" }
+        activeBookTitle = bookTitle
         val chapters = db.chapterDao().byBook(bookId).filter { it.level == 1 }.sortedBy { it.idx }
         if (chapters.isEmpty()) {
-            return BookAnalysisState.Succeeded(bookId, "这本书还没有章节")
+            val msg = "这本书还没有章节"
+            longTaskCoordinator?.complete(
+                LongTaskKind.BOOK_ANALYSIS, "《$bookTitle》全书分析完成", msg, isError = false, notifyCompletion = true,
+            )
+            return BookAnalysisState.Succeeded(bookId, msg)
         }
         // 残章跳过（实景轮 2026-11-21）：按每章字数把 1 段几字的扉页残章剔出分析清单，
         // 粗读对这种章发分类请求纯烧 API 且产出无意义（0 段章 RoughReadPlanner 已兜）
@@ -106,8 +138,20 @@ class BookAnalysisRunner(
             chapters.map { charsById[it.id] ?: 0 },
         )
         if (plan.targets.isEmpty()) {
-            return BookAnalysisState.Succeeded(bookId, "没有识别出正文章节（全部是开篇/目录/后置件），无需分析")
+            val msg = "没有识别出正文章节（全部是开篇/目录/后置件），无需分析"
+            longTaskCoordinator?.complete(
+                LongTaskKind.BOOK_ANALYSIS, "《$bookTitle》全书分析完成", msg, isError = false, notifyCompletion = true,
+            )
+            return BookAnalysisState.Succeeded(bookId, msg)
         }
+        longTaskCoordinator?.registerOrUpdate(
+            kind = LongTaskKind.BOOK_ANALYSIS,
+            title = "全书分析 · 《$bookTitle》",
+            detail = "准备分析 ${plan.targetCount} 章…",
+            progress = 0,
+            max = plan.targetCount,
+            onCancel = { stop() },
+        )
         // 并发闸：章级并行与章内单元级并行共用一个许可池 —— 在途请求总量恒 ≤ 设置值
         val aiGate = AiConcurrency(settings.aiMaxConcurrency())
         val lanes = minOf(aiGate.max, plan.targets.size)
@@ -139,11 +183,28 @@ class BookAnalysisRunner(
                             val outcome = runChapterSteps(
                                 roughPlanner, notePlanner, summaryPlanner, db, chapter.id,
                             ) { phase, d, t, _ ->
+                                val doneNow = doneChapters.get()
+                                val activeNow = activeChapters.get()
                                 setState(
                                     BookAnalysisState.Running(
-                                        bookId, doneChapters.get(), plan.targetCount, chapter.title,
-                                        phase, d, t, activeChapters.get(),
+                                        bookId, doneNow, plan.targetCount, chapter.title,
+                                        phase, d, t, activeNow,
                                     ),
+                                )
+                                val detail = if (activeNow > 1) {
+                                    "并行分析 $activeNow 章 · 已完成 $doneNow/${plan.targetCount} 章"
+                                } else if (t > 0) {
+                                    "${chapter.title} · $phase $d/$t"
+                                } else {
+                                    "${chapter.title} · $phase"
+                                }
+                                longTaskCoordinator?.registerOrUpdate(
+                                    kind = LongTaskKind.BOOK_ANALYSIS,
+                                    title = "全书分析 · 《$bookTitle》",
+                                    detail = detail,
+                                    progress = doneNow,
+                                    max = plan.targetCount,
+                                    onCancel = { stop() },
                                 )
                             }
                             if (outcome.interruptedMessage != null) {
@@ -151,7 +212,15 @@ class BookAnalysisRunner(
                                 val info = ChapterInterrupt(ti + 1, chapter.title, outcome.interruptedMessage)
                                 interrupt.updateAndGet { cur -> if (cur == null || info.index < cur.index) info else cur }
                             } else {
-                                doneChapters.incrementAndGet()
+                                val doneNow = doneChapters.incrementAndGet()
+                                longTaskCoordinator?.registerOrUpdate(
+                                    kind = LongTaskKind.BOOK_ANALYSIS,
+                                    title = "全书分析 · 《$bookTitle》",
+                                    detail = "已完成 $doneNow/${plan.targetCount} 章",
+                                    progress = doneNow,
+                                    max = plan.targetCount,
+                                    onCancel = { stop() },
+                                )
                             }
                         } catch (e: CancellationException) {
                             cancelRef.compareAndSet(null, e)
@@ -167,15 +236,24 @@ class BookAnalysisRunner(
         cancelRef.get()?.let { throw it }
         val stopped = interrupt.get()
         if (stopped != null) {
-            return BookAnalysisState.Interrupted(
-                bookId,
-                "分析到「${stopped.title}」${stopped.message}",
+            val msg = "分析到「${stopped.title}」${stopped.message}"
+            longTaskCoordinator?.complete(
+                LongTaskKind.BOOK_ANALYSIS, "《$bookTitle》全书分析已中断", msg, isError = true, notifyCompletion = true,
             )
+            return BookAnalysisState.Interrupted(bookId, msg)
         }
         // 收尾：全书总览（最后一步，best-effort）——已是当前版本零调用跳过；失败不推翻
         // 整书成果，人话写进结果行（总览页也可随时单独重新生成）
         setState(
             BookAnalysisState.Running(bookId, plan.targetCount, plan.targetCount, "全书总览", "总览", 0, 0),
+        )
+        longTaskCoordinator?.registerOrUpdate(
+            kind = LongTaskKind.BOOK_ANALYSIS,
+            title = "全书分析 · 《$bookTitle》",
+            detail = "正在生成全书总览…",
+            progress = plan.targetCount,
+            max = plan.targetCount,
+            onCancel = { stop() },
         )
         val overviewNote = if (db.bookDao().get(bookId)?.overviewJson
                 ?.let { OverviewCodec.decode(it)?.promptVersion == OverviewCodec.VERSION } == true
@@ -195,10 +273,11 @@ class BookAnalysisRunner(
                 "全书总览未生成（${e.message ?: "未知错误"}），可在全书总览页单独重试"
             }
         }
-        return BookAnalysisState.Succeeded(
-            bookId,
-            "全书分析完成：${doneChapters.get()} 章（跳过 ${plan.skippedCount} 章开篇/目录/后置件）；$overviewNote",
+        val msg = "全书分析完成：${doneChapters.get()} 章（跳过 ${plan.skippedCount} 章开篇/目录/后置件）；$overviewNote"
+        longTaskCoordinator?.complete(
+            LongTaskKind.BOOK_ANALYSIS, "《$bookTitle》全书分析完成", msg, isError = false, notifyCompletion = true,
         )
+        return BookAnalysisState.Succeeded(bookId, msg)
     }
 
     /** 并行执行的章中断记录：index 取最小失败章序（1-based），reason 与之绑定同一次失败 */
