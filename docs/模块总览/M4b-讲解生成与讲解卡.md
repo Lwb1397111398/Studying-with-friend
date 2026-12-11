@@ -95,4 +95,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-11 · 第 3 期 Prompt 纠偏与单单元缓存隔离：消除 `explain_note.txt` 「不重复解释已列术语」的自相矛盾禁令并补齐社科/理工模板；`NotePlanner.noteVersion` 改按每单元批注 `unitMemoVersion` 哈希判定，增改一条批注仅重算所属单元而不雪崩整章缓存。
+2026-12-11 · 并发测试竞态修复：PromptAndPlannerCalibrationTest 改用 AtomicInteger、Collections.synchronizedList 与单线程 SQLite 执行器，消除默认 3 路并发下测试替身计数抖动（3/3 通过，M4b 生产逻辑不变）。
