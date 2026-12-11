@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +60,7 @@ import com.studyfriend.app.data.study.BookAnalysisScope
 import com.studyfriend.app.data.study.BookAnalysisState
 import com.studyfriend.app.data.study.RoughRunState
 import com.studyfriend.app.data.study.SummaryPlanner
+import com.studyfriend.app.ui.theme.AdaptiveDimens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -151,10 +154,13 @@ fun ChapterListScreen(
             )
             return@Column
         }
-        LazyColumn(
-            Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 24.dp),
-        ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            LazyColumn(
+                Modifier
+                    .widthIn(max = AdaptiveDimens.MaxContentWidth)
+                    .fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
             // 一键分析入口卡（阅读体验轮）：老板点名「AI 一键分析完我再自己去读」——
             // 放在总览入口之前的最显眼位置；空闲可点、运行中显示进度、结束时显示结果
             item(key = "analysis_entry") {
@@ -238,6 +244,7 @@ fun ChapterListScreen(
                         SectionRow(item.row) { onOpenChapter(item.parentChapterId, item.row.title) }
                     }
                 }
+            }
             }
         }
 

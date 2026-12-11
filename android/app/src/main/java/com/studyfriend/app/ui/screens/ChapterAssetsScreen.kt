@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -77,6 +79,9 @@ import com.studyfriend.app.mindmap.TreeText
 import com.studyfriend.app.ui.components.MapController
 import com.studyfriend.app.ui.components.MdText
 import com.studyfriend.app.ui.components.MindMapPanel
+import com.studyfriend.app.ui.theme.AdaptiveDimens
+import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
+import com.studyfriend.app.ui.theme.ReadableWidthBox
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -254,11 +259,15 @@ private fun GeneratePane(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = AdaptiveDimens.MaxReadingWidth)
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
         when (val s = state) {
             // 排队等待中（体验增量轮）：前一个 AI 任务释放全局锁后自动开跑
             is SummaryRunState.Queued -> if (s.chapterId == chapterId) {
@@ -308,10 +317,11 @@ private fun GeneratePane(
                 Button(onClick = onStart, enabled = hasMarks) { Text("让搭子总结本章") }
             }
         }
+        }
     }
 }
 
-/** 有资产视图：四 Tab（Succeeded 旧状态无需展示，asset Flow 已把页面切到此处） */
+/** 有资产视图：五 Tab（总结 / 导图 / 记忆 / 自测 / 复述），宽屏自动居中限宽与双栏 */
 @Composable
 private fun AssetTabs(
     asset: ChapterAssetEntity,
@@ -326,30 +336,49 @@ private fun AssetTabs(
     modifier: Modifier = Modifier,
 ) {
     val titles = TAB_IDS.map { TAB_LABELS.getValue(it) }
+    val isExpanded = LocalWindowWidthSizeClass.current.isExpanded
     Column(modifier = modifier.fillMaxSize()) {
-        SegmentedTabs(titles = titles, selectedIndex = tab, onSelect = onTab)
+        if (isExpanded) {
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Box(Modifier.widthIn(max = 560.dp)) {
+                    SegmentedTabs(titles = titles, selectedIndex = tab, onSelect = onTab)
+                }
+            }
+        } else {
+            SegmentedTabs(titles = titles, selectedIndex = tab, onSelect = onTab)
+        }
         when (tab) {
             0 -> Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) { MdText(asset.summaryMd, onParaRef = onParaRef) }
+            ) {
+                ReadableWidthBox(AdaptiveDimens.MaxReadingWidth) {
+                    MdText(asset.summaryMd, onParaRef = onParaRef)
+                }
+            }
 
             1 -> MindmapPane(asset, chapterTitle, onOpenChapter)
 
-            2 -> MemoryPane(asset, onParaRef)
+            2 -> MemoryPane(asset, onParaRef, isExpanded = isExpanded)
 
             // 资产版本换代后题卡状态（展开/输入框）必须重建：rememberSaveable 键不含版本，用 key 隔离
-            3 -> key(asset.createdAt) { QuizPane(asset, chapterId, onOpenSettings) }
+            3 -> key(asset.createdAt) { QuizPane(asset, chapterId, onOpenSettings, isExpanded = isExpanded) }
 
             // 合书复述（提取轮）：复述输入与资产版本同生命周期，重生成后清空重写
-            4 -> key(asset.createdAt) { RecallPane(asset, onOpenSettings) }
+            4 -> key(asset.createdAt) { RecallPane(asset, onOpenSettings, isExpanded = isExpanded) }
         }
     }
 }
 
-/** 自测 Tab（计划 M5 §3.5 + 学习闭环轮 AI 判卷）：逐题作答自评落库（同版资产内追加历史）+ 底部讲解自问（只翻面不落库） */
+/** 自测 Tab（计划 M5 §3.5 + 学习闭环轮 AI 判卷）：逐题作答自评落库 + 讲解自问；宽屏下双栏对照 */
 @Composable
-private fun QuizPane(asset: ChapterAssetEntity, chapterId: Long, onOpenSettings: () -> Unit, modifier: Modifier = Modifier) {
+private fun QuizPane(
+    asset: ChapterAssetEntity,
+    chapterId: Long,
+    onOpenSettings: () -> Unit,
+    isExpanded: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     val app = LocalContext.current.applicationContext as StudyApp
     val db = app.database
     val scope = rememberCoroutineScope()
@@ -366,10 +395,7 @@ private fun QuizPane(asset: ChapterAssetEntity, chapterId: Long, onOpenSettings:
         value = qs
     }
 
-    Column(
-        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    val renderQuizCards: @Composable () -> Unit = {
         if (questions.isEmpty()) {
             Text("这套总结包没有自测题", style = MaterialTheme.typography.bodyMedium)
         }
@@ -392,34 +418,71 @@ private fun QuizPane(asset: ChapterAssetEntity, chapterId: Long, onOpenSettings:
                 onOpenSettings = onOpenSettings,
             )
         }
-        if (selfQuestions.isNotEmpty()) {
-            MdText("## 讲解自问")
-            selfQuestions.forEachIndexed { i, sq ->
-                SelfCheckCard(i, sq, onAnswer = { answer, verdict ->
-                    scope.launch {
-                        db.quizAttemptDao().insert(
-                            QuizAttemptEntity(
-                                chapterId = chapterId,
-                                qIndex = DbValues.NOTE_Q_BASE + i, // 与章末自测 qIndex 空间隔离
-                                answer = answer, verdict = verdict, feedback = null,
-                                createdAt = System.currentTimeMillis(),
-                                source = "NOTE",
-                            ),
-                        )
-                    }
-                })
+    }
+    val renderSelfCheckCards: @Composable () -> Unit = {
+        MdText("## 讲解自问")
+        selfQuestions.forEachIndexed { i, sq ->
+            SelfCheckCard(i, sq, onAnswer = { answer, verdict ->
+                scope.launch {
+                    db.quizAttemptDao().insert(
+                        QuizAttemptEntity(
+                            chapterId = chapterId,
+                            qIndex = DbValues.NOTE_Q_BASE + i,
+                            answer = answer, verdict = verdict, feedback = null,
+                            createdAt = System.currentTimeMillis(),
+                            source = "NOTE",
+                        ),
+                    )
+                }
+            })
+        }
+    }
+
+    if (isExpanded && selfQuestions.isNotEmpty()) {
+        Row(
+            modifier = modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                renderQuizCards()
+            }
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                renderSelfCheckCards()
+            }
+        }
+    } else {
+        Column(
+            modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                modifier = Modifier.widthIn(max = AdaptiveDimens.MaxContentWidth).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                renderQuizCards()
+                if (selfQuestions.isNotEmpty()) renderSelfCheckCards()
             }
         }
     }
 }
 
 /**
- * 合书复述 Tab（提取轮，来自读书方法调研）：合上书凭记忆写三句——主张/支撑/存疑，
- * 写完让搭子对照章末总结判卷（说到的主干/漏掉的主干/一句建议）。低摩擦引导不强制：
- * 判卷是手动按钮；复述文本 rememberSaveable 暂存不落库（进程内不丢，重生成后清空重写）。
+ * 合书复述 Tab（提取轮）：合上书凭记忆写三句——主张/支撑/存疑，
+ * 写完让搭子对照章末总结判卷；宽屏下左栏写、右栏看提示与判卷结果。
  */
 @Composable
-private fun RecallPane(asset: ChapterAssetEntity, onOpenSettings: () -> Unit, modifier: Modifier = Modifier) {
+private fun RecallPane(
+    asset: ChapterAssetEntity,
+    onOpenSettings: () -> Unit,
+    isExpanded: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     val app = LocalContext.current.applicationContext as StudyApp
     val scope = rememberCoroutineScope()
     var claim by rememberSaveable { mutableStateOf("") }
@@ -453,10 +516,7 @@ private fun RecallPane(asset: ChapterAssetEntity, onOpenSettings: () -> Unit, mo
         }
     }
 
-    Column(
-        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    val renderGuideAndFeedback: @Composable () -> Unit = {
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
             shape = MaterialTheme.shapes.small,
@@ -468,37 +528,6 @@ private fun RecallPane(asset: ChapterAssetEntity, onOpenSettings: () -> Unit, mo
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(10.dp),
             )
-        }
-        OutlinedTextField(
-            value = claim,
-            onValueChange = { claim = it },
-            label = { Text("这一章主张什么？") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4,
-        )
-        OutlinedTextField(
-            value = support,
-            onValueChange = { support = it },
-            label = { Text("靠什么支撑？") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4,
-        )
-        OutlinedTextField(
-            value = belief,
-            onValueChange = { belief = it },
-            label = { Text("我信不信？哪里存疑？") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 4,
-        )
-        Button(
-            onClick = { runJudge() },
-            enabled = !judging && (claim.isNotBlank() || support.isNotBlank() || belief.isNotBlank()),
-            modifier = Modifier.align(Alignment.End),
-        ) {
-            Text(if (judging) "搭子正在对照判卷…" else "让搭子对照判卷")
         }
         if (result != null) {
             val r = result!!
@@ -534,6 +563,69 @@ private fun RecallPane(asset: ChapterAssetEntity, onOpenSettings: () -> Unit, mo
                     TextButton(onClick = onOpenSettings) { Text("去设置") }
                 }
             }
+        }
+    }
+
+    val renderInputs: @Composable () -> Unit = {
+        OutlinedTextField(
+            value = claim,
+            onValueChange = { claim = it },
+            label = { Text("这一章主张什么？") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        OutlinedTextField(
+            value = support,
+            onValueChange = { support = it },
+            label = { Text("靠什么支撑？") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        OutlinedTextField(
+            value = belief,
+            onValueChange = { belief = it },
+            label = { Text("我信不信？哪里存疑？") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Button(
+                onClick = { runJudge() },
+                enabled = !judging && (claim.isNotBlank() || support.isNotBlank() || belief.isNotBlank()),
+            ) {
+                Text(if (judging) "搭子正在对照判卷…" else "让搭子对照判卷")
+            }
+        }
+    }
+
+    if (isExpanded) {
+        Row(
+            modifier = modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                renderInputs()
+            }
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                renderGuideAndFeedback()
+            }
+        }
+    } else {
+        Column(
+            modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            renderGuideAndFeedback()
+            renderInputs()
         }
     }
 }
@@ -713,9 +805,14 @@ private fun SelfCheckCard(
     }
 }
 
-/** 记忆 Tab：记忆思路 + 串联，顶部 TTS 朗读（计划 M5 §3.4 记忆思路朗读；TTS 双模式同正文听书） */
+/** 记忆 Tab：记忆思路 + 串联，顶部 TTS 朗读；宽屏下双栏对照 */
 @Composable
-private fun MemoryPane(asset: ChapterAssetEntity, onParaRef: (Int) -> Unit = {}, modifier: Modifier = Modifier) {
+private fun MemoryPane(
+    asset: ChapterAssetEntity,
+    onParaRef: (Int) -> Unit = {},
+    isExpanded: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val app = context.applicationContext as StudyApp
@@ -744,10 +841,7 @@ private fun MemoryPane(asset: ChapterAssetEntity, onParaRef: (Int) -> Unit = {},
         tts.notice.collect { withContext(Dispatchers.Main) { value = it } }
     }
 
-    Column(
-        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    val renderMemoryBody: @Composable () -> Unit = {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             val busy = ttsState is TtsState.Speaking || ttsState is TtsState.Preparing
             OutlinedButton(onClick = { tts.toggle(asset.memoryMd) }) {
@@ -759,15 +853,42 @@ private fun MemoryPane(asset: ChapterAssetEntity, onParaRef: (Int) -> Unit = {},
                 else -> {}
             }
         }
-        // 回落提示（离线模型没下载，这次先用系统语音）：朗读中低调显示
         if (ttsState is TtsState.Speaking || ttsState is TtsState.Preparing) {
             ttsNotice?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         MdText(asset.memoryMd)
-        MdText("## 串联成一条线")
-        MdText(asset.chainMd, onParaRef = onParaRef)
+    }
+
+    if (isExpanded) {
+        Row(
+            modifier = modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                renderMemoryBody()
+            }
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                MdText("## 串联成一条线")
+                MdText(asset.chainMd, onParaRef = onParaRef)
+            }
+        }
+    } else {
+        Column(
+            modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            renderMemoryBody()
+            MdText("## 串联成一条线")
+            MdText(asset.chainMd, onParaRef = onParaRef)
+        }
     }
 }
 

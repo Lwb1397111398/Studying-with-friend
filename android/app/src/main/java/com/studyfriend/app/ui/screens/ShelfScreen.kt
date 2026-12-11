@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -68,6 +69,9 @@ import com.studyfriend.app.data.db.BookProgress
 import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.db.VisionProgress
 import com.studyfriend.app.data.vision.VisionScheduler
+import com.studyfriend.app.ui.theme.AdaptiveDimens
+import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
+import com.studyfriend.app.ui.theme.WindowWidthSizeClass
 import kotlinx.coroutines.launch
 
 /** 封面色板（上→下渐变）：低饱和书房色，与米白纸感主题协调；按 book.id 稳定取色，同一本书永远同色 */
@@ -314,114 +318,170 @@ private fun BookShelf(
     onOpenBook: (BookEntity) -> Unit,
     onMenu: (BookEntity) -> Unit,
 ) {
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 108.dp),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 104.dp),
-        horizontalArrangement = Arrangement.spacedBy(18.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
-    ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text("书架", style = MaterialTheme.typography.headlineMedium)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "共 ${books.size} 本",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = 3.dp),
-                    )
-                }
-                // 标题下的主色小横条：一点书签丝带的味道
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    Modifier
-                        .width(36.dp)
-                        .height(3.dp)
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-                            ),
-                            RoundedCornerShape(2.dp),
-                        ),
-                )
-            }
-        }
-        // 继续读卡（体验优化轮重做）：小封面 + 书名章名 + 进度 + 箭头，primaryContainer 底更醒目
-        if (continueBook != null && continueChapterTitle.isNotBlank()) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                val (ctop, cbottom) = COVER_PALETTES[(continueBook.id % COVER_PALETTES.size).toInt()]
-                val cprog = progressByBook[continueBook.id]
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { continueBook.lastReadChapterId?.let(onContinueRead) },
-                ) {
+    val widthClass = LocalWindowWidthSizeClass.current
+    val (minCoverWidth, hPad, colGap) = when (widthClass) {
+        WindowWidthSizeClass.Expanded -> Triple(152.dp, 28.dp, 22.dp)
+        WindowWidthSizeClass.Medium -> Triple(132.dp, 24.dp, 20.dp)
+        WindowWidthSizeClass.Compact -> Triple(108.dp, 20.dp, 18.dp)
+    }
+    val hasContinue = continueBook != null && continueChapterTitle.isNotBlank()
+
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = minCoverWidth),
+            modifier = Modifier
+                .widthIn(max = AdaptiveDimens.MaxShelfWidth)
+                .fillMaxSize(),
+            contentPadding = PaddingValues(start = hPad, end = hPad, top = 12.dp, bottom = 104.dp),
+            horizontalArrangement = Arrangement.spacedBy(colGap),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            if (widthClass.isAtLeastMedium && hasContinue) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Row(
-                        Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // 小封面缩略：同封面色板渐变 + 首字，一眼认出是哪本
-                        Box(
-                            Modifier
-                                .size(width = 40.dp, height = 56.dp)
-                                .shadow(3.dp, RoundedCornerShape(6.dp))
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Brush.verticalGradient(listOf(ctop, cbottom))),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                continueBook.title.take(1).ifBlank { "书" },
-                                color = Color.White.copy(alpha = 0.92f),
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "继续读",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            Text(
-                                "《${continueBook.title}》· $continueChapterTitle",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (cprog != null && cprog.totalChapters > 0) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    // 「粗读」不说「已读」：口径是粗读完成章数（readState=DONE），
-                                    // 用户读到一半没跑粗读也显示 0，写「已读」像坏了（wave-1 实录）
-                                    "粗读 ${cprog.readChapters}/${cprog.totalChapters} 章",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        Icon(
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                            contentDescription = "继续阅读",
-                            tint = MaterialTheme.colorScheme.primary,
+                        ShelfHeaderBlock(bookCount = books.size)
+                        Spacer(Modifier.width(20.dp))
+                        ContinueReadingCard(
+                            book = continueBook!!,
+                            chapterTitle = continueChapterTitle,
+                            progress = progressByBook[continueBook.id],
+                            onContinueRead = onContinueRead,
+                            modifier = Modifier.widthIn(min = 320.dp, max = 460.dp),
+                        )
+                    }
+                }
+            } else {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ShelfHeaderBlock(
+                        bookCount = books.size,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                    )
+                }
+                if (hasContinue) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        ContinueReadingCard(
+                            book = continueBook!!,
+                            chapterTitle = continueChapterTitle,
+                            progress = progressByBook[continueBook.id],
+                            onContinueRead = onContinueRead,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
             }
+            items(books, key = { it.id }) { book ->
+                BookCard(
+                    book,
+                    due = dueByBook[book.id] ?: 0,
+                    vision = visionByBook[book.id],
+                    progress = progressByBook[book.id],
+                    onClick = { onOpenBook(book) },
+                    onLongClick = { onMenu(book) },
+                )
+            }
         }
-        items(books, key = { it.id }) { book ->
-            BookCard(
-                book,
-                due = dueByBook[book.id] ?: 0,
-                vision = visionByBook[book.id],
-                progress = progressByBook[book.id],
-                onClick = { onOpenBook(book) },
-                onLongClick = { onMenu(book) },
+    }
+}
+
+@Composable
+private fun ShelfHeaderBlock(
+    bookCount: Int,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text("书架", style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "共 $bookCount 本",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 3.dp),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            Modifier
+                .width(36.dp)
+                .height(3.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                    ),
+                    RoundedCornerShape(2.dp),
+                ),
+        )
+    }
+}
+
+@Composable
+private fun ContinueReadingCard(
+    book: BookEntity,
+    chapterTitle: String,
+    progress: BookProgress?,
+    onContinueRead: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val (ctop, cbottom) = COVER_PALETTES[(book.id % COVER_PALETTES.size).toInt()]
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.clickable { book.lastReadChapterId?.let(onContinueRead) },
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(width = 40.dp, height = 56.dp)
+                    .shadow(3.dp, RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Brush.verticalGradient(listOf(ctop, cbottom))),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    book.title.take(1).ifBlank { "书" },
+                    color = Color.White.copy(alpha = 0.92f),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "继续读",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    "《${book.title}》· $chapterTitle",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (progress != null && progress.totalChapters > 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "粗读 ${progress.readChapters}/${progress.totalChapters} 章",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "继续阅读",
+                tint = MaterialTheme.colorScheme.primary,
             )
         }
     }

@@ -3,8 +3,16 @@ package com.studyfriend.app.ui.nav
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
@@ -14,17 +22,22 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -115,25 +128,36 @@ fun AppNav() {
     LaunchedEffect(Unit) { updateVm.autoCheckIfNeeded() }
 
     val isRootTab = currentRoute in tabs.map { it.route }
+    val isExpanded = LocalWindowWidthSizeClass.current.isExpanded
+    val showRail = isRootTab && isExpanded
+    val showBottomBar = isRootTab && !isExpanded
+    val navigateTab: (String) -> Unit = { route ->
+        navController.navigate(route) {
+            popUpTo(navController.graph.startDestinationId) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
     Scaffold(
-        contentWindowInsets = if (isRootTab) ScaffoldDefaults.contentWindowInsets else WindowInsets(0, 0, 0, 0),
+        contentWindowInsets = when {
+            showBottomBar -> ScaffoldDefaults.contentWindowInsets
+            // 宽屏下左侧 NavigationRail 自带系统栏避让，主内容区只保留纵向与右侧 insets，防重复加宽
+            showRail -> ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.End)
+            else -> WindowInsets(0, 0, 0, 0)
+        },
         bottomBar = {
-            // 导入/确认目录是子流程，不显示底部导航
-            if (isRootTab) {
+            // 导入/确认目录是子流程，不显示底部导航；宽屏下切至左侧 NavigationRail
+            if (showBottomBar) {
                 NavigationBar(
+                    modifier = Modifier.testTag("app_bottom_bar"),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     tonalElevation = 0.dp,
                 ) {
                     tabs.forEach { tab ->
                         NavigationBarItem(
                             selected = currentRoute == tab.route,
-                            onClick = {
-                                navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.startDestinationId) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
+                            onClick = { navigateTab(tab.route) },
                             icon = { Icon(tab.icon, contentDescription = tab.label) },
                             label = { Text(tab.label) },
                         )
@@ -143,15 +167,42 @@ fun AppNav() {
         },
     ) { padding ->
         UpdateDialog(vm = updateVm)
-        NavHost(
-            navController = navController,
-            startDestination = Routes.SHELF,
-            modifier = Modifier.padding(padding).consumeWindowInsets(padding),
-            enterTransition = { fadeIn(tween(200)) },
-            exitTransition = { fadeOut(tween(180)) },
-            popEnterTransition = { fadeIn(tween(200)) },
-            popExitTransition = { fadeOut(tween(180)) },
-        ) {
+        // 固定双子节点 Row：Slot 0 仅在宽屏一级 Tab 展开 NavigationRail，Slot 1 始终承托 NavHost，防断点切换重建导航栈
+        Row(Modifier.fillMaxSize()) {
+            Box {
+                if (showRail) {
+                    Row(Modifier.fillMaxHeight()) {
+                        NavigationRail(
+                            modifier = Modifier.testTag("app_nav_rail"),
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ) {
+                            Spacer(Modifier.height(12.dp))
+                            tabs.forEach { tab ->
+                                NavigationRailItem(
+                                    selected = currentRoute == tab.route,
+                                    onClick = { navigateTab(tab.route) },
+                                    icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                    label = { Text(tab.label) },
+                                )
+                            }
+                        }
+                        VerticalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                NavHost(
+                    navController = navController,
+                    startDestination = Routes.SHELF,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .consumeWindowInsets(padding),
+                    enterTransition = { fadeIn(tween(200)) },
+                    exitTransition = { fadeOut(tween(180)) },
+                    popEnterTransition = { fadeIn(tween(200)) },
+                    popExitTransition = { fadeOut(tween(180)) },
+                ) {
             composable(Routes.SHELF) {
                 ShelfScreen(
                     onImport = {
@@ -314,6 +365,8 @@ fun AppNav() {
                     onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                     onOpenChapter = { chapterId -> navController.navigate(Routes.read(chapterId)) },
                 )
+            }
+                }
             }
         }
     }

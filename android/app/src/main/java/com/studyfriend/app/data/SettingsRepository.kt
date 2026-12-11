@@ -538,6 +538,69 @@ class SettingsRepository(
     suspend fun updateLastCheckedMs(): Long =
         db.settingDao().get(KEY_UPDATE_LAST)?.value?.toLongOrNull() ?: 0L
 
+    // ---- WebDAV 云同步配置（第 2 期：密码沿用 SecretStore + _enc 后缀，备份导出自动排除） ----
+
+    suspend fun loadWebDavConfig(): com.studyfriend.app.data.sync.WebDavConfig =
+        com.studyfriend.app.data.sync.WebDavConfig(
+            serverUrl = db.settingDao().get(KEY_WEBDAV_URL)?.value.orEmpty(),
+            username = db.settingDao().get(KEY_WEBDAV_USER)?.value.orEmpty(),
+            hasPassword = db.settingDao().get(KEY_WEBDAV_PASS_ENC)?.value != null,
+            remoteDir = db.settingDao().get(KEY_WEBDAV_DIR)?.value
+                ?.takeIf { it.isNotBlank() }
+                ?: com.studyfriend.app.data.sync.WebDavConfig.DEFAULT_REMOTE_DIR,
+            syncFigures = db.settingDao().get(KEY_WEBDAV_SYNC_FIGURES)?.value != "false",
+            lastSyncAt = db.settingDao().get(KEY_WEBDAV_LAST_SYNC_AT)?.value?.toLongOrNull() ?: 0L,
+            lastSummary = db.settingDao().get(KEY_WEBDAV_LAST_SUMMARY)?.value.orEmpty(),
+        )
+
+    /** 保存 WebDAV 配置；[passwordPlain] 为 null 或空白时保持已有加密密码不变 */
+    suspend fun saveWebDavConfig(
+        serverUrl: String,
+        username: String,
+        passwordPlain: String?,
+        remoteDir: String,
+        syncFigures: Boolean,
+    ) {
+        val cleanUrl = serverUrl.trim()
+        val cleanUser = username.trim()
+        val cleanDir = remoteDir.trim().trim('/')
+            .ifBlank { com.studyfriend.app.data.sync.WebDavConfig.DEFAULT_REMOTE_DIR }
+        db.withTransaction {
+            db.settingDao().upsert(SettingEntity(KEY_WEBDAV_URL, cleanUrl))
+            db.settingDao().upsert(SettingEntity(KEY_WEBDAV_USER, cleanUser))
+            db.settingDao().upsert(SettingEntity(KEY_WEBDAV_DIR, cleanDir))
+            db.settingDao().upsert(SettingEntity(KEY_WEBDAV_SYNC_FIGURES, if (syncFigures) "true" else "false"))
+            if (!passwordPlain.isNullOrBlank()) {
+                db.settingDao().upsert(SettingEntity(KEY_WEBDAV_PASS_ENC, store.encrypt(passwordPlain)))
+            }
+        }
+    }
+
+    /** 解出 WebDAV 应用密码：解密失败返回 null 且保留密文；仅结构性损坏时删除 */
+    suspend fun decryptWebDavPasswordOrNull(): String? {
+        val payload = db.settingDao().get(KEY_WEBDAV_PASS_ENC)?.value ?: return null
+        if (isStructurallyCorrupt(payload)) {
+            db.settingDao().delete(KEY_WEBDAV_PASS_ENC)
+            return null
+        }
+        return try {
+            store.decrypt(payload)
+        } catch (e: SecretCryptoException) {
+            null
+        }
+    }
+
+    suspend fun clearWebDavPassword() {
+        db.settingDao().delete(KEY_WEBDAV_PASS_ENC)
+    }
+
+    suspend fun saveWebDavLastSync(atMs: Long, summary: String) {
+        db.withTransaction {
+            db.settingDao().upsert(SettingEntity(KEY_WEBDAV_LAST_SYNC_AT, atMs.toString()))
+            db.settingDao().upsert(SettingEntity(KEY_WEBDAV_LAST_SUMMARY, summary))
+        }
+    }
+
     /**
      * 组装视觉转写器列表（R3 多模型轮转）：开关开且至少一个档案可用才非空。
      * 主视觉 = VISION 角色档案（未指派跟随主力档案）；备用 = VISION2 角色档案
@@ -659,6 +722,14 @@ class SettingsRepository(
         // 复习到期列表排序（P1 复习两小招：risk=最快要忘优先 / due=到期序 / random=随机）
         const val KEY_REVIEW_SORT = "review_sort_mode"
         val REVIEW_SORT_MODES = listOf("risk", "due", "random")
+        // WebDAV 云同步（第 2 期：_enc 后缀加密密码不进备份导出、恢复不覆盖）
+        const val KEY_WEBDAV_URL = "webdav_url"
+        const val KEY_WEBDAV_USER = "webdav_username"
+        const val KEY_WEBDAV_PASS_ENC = "webdav_password_enc"
+        const val KEY_WEBDAV_DIR = "webdav_remote_dir"
+        const val KEY_WEBDAV_SYNC_FIGURES = "webdav_sync_figures"
+        const val KEY_WEBDAV_LAST_SYNC_AT = "webdav_last_sync_at"
+        const val KEY_WEBDAV_LAST_SUMMARY = "webdav_last_sync_summary"
         val DETAIL_LEVELS = listOf("简略", "标准", "深入")
         const val DEFAULT_BASE = "https://api.openai.com/v1"
         const val DEFAULT_MODEL = "gpt-4o-mini"

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -64,276 +66,183 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.studyfriend.app.StudyApp
-import com.studyfriend.app.data.BookRepository
 import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.db.DueItem
-import com.studyfriend.app.data.db.QuizAttemptEntity
-import com.studyfriend.app.data.db.computeStreak
 import com.studyfriend.app.data.study.DAY_MS
-import com.studyfriend.app.data.study.CheckQuestion
 import com.studyfriend.app.data.study.Fsrs
-import com.studyfriend.app.data.study.KeyTermsCodec
-import com.studyfriend.app.data.study.QuizCodec
 import com.studyfriend.app.data.study.QuizQuestion
 import com.studyfriend.app.data.study.ReviewVerdict
 import com.studyfriend.app.data.study.TermBookGroup
-import com.studyfriend.app.data.study.TermChapter
-import com.studyfriend.app.data.study.decodeCheckQuestions
 import com.studyfriend.app.data.study.aggregateVerdict
 import com.studyfriend.app.data.study.DedupedTerm
-import com.studyfriend.app.data.study.buildTermGroups
-import com.studyfriend.app.data.study.dedupeBookTerms
-import com.studyfriend.app.data.study.latestWrongAttempts
 import com.studyfriend.app.data.study.nextStreakMilestone
 import com.studyfriend.app.data.study.streakMilestoneHit
 import com.studyfriend.app.ui.components.SegmentedTabs
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.studyfriend.app.ui.theme.AdaptiveDimens
+import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
+import com.studyfriend.app.ui.theme.ReadableWidthBox
 
 /**
- * 复习中心（M6 计划 §3.1 + 学习闭环轮）：Tab0 今日复习（到期列表 → 章内评估流）
- * + Tab1 错题本（去重按书分组，可整书重测）+ Tab2 术语卡盒（全书 keyTerms 按书翻看）。
- * 底栏 Tab 页，自行取 StudyApp 依赖；第八波加 onContinueRead（空态续读卡导航回调，
- * 缺省空实现保持旧无参行为）。
+ * 复习中心（M6 计划 §3.1 + 学习闭环轮 + 第 2 期 ViewModel 解耦与宽屏双栏）：
+ * - 窄屏/中等屏：单一 LazyColumn，保持与既有测试/单手滚动一致；
+ * - 宽屏（≥840dp）：左栏统计卡+热力图、右栏分段页签与复习/错题/术语流。
  */
 @Composable
 fun ReviewScreen(
     onContinueRead: (chapterId: Long) -> Unit = {},
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
-    val repo = remember { BookRepository(app.database, app.filesDir) }
+    val vm: ReviewViewModel = viewModel(factory = ReviewViewModel.factory(app))
+    val isExpanded = LocalWindowWidthSizeClass.current.isExpanded
+    val termContext = LocalContext.current
 
-    var tab by rememberSaveable { mutableIntStateOf(0) }
-    // 评估会话快照（计划 §2.2）：进入时读一次资产；复习中资产被重生成/清空不中途换题。
-    // 会话不跨旋转恢复（统一 remember，与 M5 ChapterAssetsScreen 同口径）
-    var session by remember { mutableStateOf<ReviewSession?>(null) }
-    // 学习闭环轮：错题重测会话（null = 不在重测中）
-    var wrongSession by remember { mutableStateOf<WrongSession?>(null) }
-
-    if (session != null) {
-        val s = session!!
+    vm.session?.let { s ->
         ReviewSessionPane(
             session = s,
-            onDone = { adv ->
-                // 落库挂 appScope：自评完成瞬间切 Tab/退页也不丢这次推进（P0-①：卡状态+复习日志同事务落库）
-                app.appScope.launch {
-                    repo.markReviewResult(s.due.item.id, adv)
-                }
-                session = null
-            },
-            onCancel = { session = null },
+            onDone = { adv -> vm.completeDueSession(adv) },
+            onCancel = { vm.cancelDueSession() },
         )
         return
     }
-    if (wrongSession != null) {
-        val s = wrongSession!!
+    vm.wrongSession?.let { s ->
         WrongSessionPane(
             session = s,
-            onAnswer = { row, answer, verdict ->
-                // 逐题落 quiz_attempts：重测的 CORRECT 最新行使题目自动出列（wrongLatest 去重语义）
-                app.appScope.launch {
-                    repo.addAttempt(
-                        QuizAttemptEntity(
-                            chapterId = row.chapterId, qIndex = row.qIndex, answer = answer,
-                            verdict = verdict, feedback = row.explain.takeIf { it.isNotBlank() },
-                            createdAt = System.currentTimeMillis(),
-                            source = row.source,
-                        ),
-                    )
-                }
-            },
-            onDone = { wrongSession = null },
+            onAnswer = { row, answer, verdict -> vm.submitWrongAnswer(row, answer, verdict) },
+            onDone = { vm.finishWrongRetest() },
         )
         return
     }
 
-        // P1-⑤ 激励统计：统计卡（今日目标环/连续/累计）+ 热力图卡，refreshKey 让撤销评分后重查
-        var statsRefresh by remember { mutableIntStateOf(0) }
-        val today = remember { java.time.LocalDate.now().toString() }
-        val stats by produceState<ReadingSummary?>(initialValue = null, statsRefresh) {
-            val byDay = app.database.readingStatDao().minutesByDay()
-            value = ReadingSummary(
-                todayMinutes = byDay.firstOrNull { it.day == today }?.minutes ?: 0,
-                streakDays = computeStreak(byDay.map { it.day }.toSet(), java.time.LocalDate.now()),
-                totalMinutes = byDay.sumOf { it.minutes },
-                byDay = byDay,
+    val renderTabItems: LazyListScope.() -> Unit = {
+        when (vm.tab) {
+            0 -> duePaneItems(
+                sorted = vm.sortedDue,
+                now = vm.now,
+                sortMode = vm.sortMode,
+                onSortModeChange = { vm.updateSortMode(it) },
+                contBookChapter = vm.contBookChapter,
+                onContinueRead = onContinueRead,
+                onStart = { vm.startDueSession(it) },
+            )
+            1 -> wrongBookPaneItems(
+                rows = vm.wrongRows,
+                expandedKey = vm.wrongExpandedKey,
+                onToggleExpand = { vm.toggleWrongExpand(it) },
+                onRetest = { vm.startWrongRetest(it) },
+            )
+            else -> termsPaneItems(
+                data = vm.termsData,
+                expandedChapter = vm.expandedTermChapter,
+                onToggleChapter = { vm.toggleTermChapter(it) },
+                onScheduleBookTerms = { g, deduped ->
+                    vm.scheduleBookTerms(g, deduped) { count ->
+                        android.widget.Toast.makeText(
+                            termContext, "已加入 $count 个术语（重复的自动跳过）",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                },
             )
         }
-        val goalMinutes by produceState(initialValue = DEFAULT_GOAL_MINUTES, statsRefresh) {
-            value = app.settingsRepo.readDailyGoalMinutes()
-        }
-        val canUndo by produceState(initialValue = false, statsRefresh) {
-            value = app.database.reviewLogDao().latest() != null
-        }
+    }
 
-        // P1 复习两小招：排序模式持久化（坏值回退 risk）
-        var sortMode by remember { mutableStateOf("risk") }
-        LaunchedEffect(Unit) { sortMode = app.settingsRepo.readReviewSortMode() }
-        val setSortMode: (String) -> Unit = { mode ->
-            sortMode = mode
-            app.appScope.launch { app.settingsRepo.saveReviewSortMode(mode) }
-        }
-
-        // 统一在单一 LazyColumn 顶部收集三页签状态，确保小屏/平板共用一个顺滑纵向滚动轴（且保持语义树单滚容器不变）
-        val now = remember { System.currentTimeMillis() }
-        val dueList = if (tab == 0) {
-            repo.dueListWithBookFlow(now).collectAsStateWithLifecycle(initialValue = emptyList()).value
-        } else {
-            emptyList()
-        }
-        val visibleDue = remember(dueList) {
-            dueList.distinctBy {
-                if (it.item.itemType == DbValues.ITEM_TERM) "term_${it.item.id}" else it.item.bookId to it.item.chapterId
-            }
-        }
-        val sortedDue = remember(visibleDue, sortMode) {
-            when (sortMode) {
-                "due" -> visibleDue.sortedBy { it.item.dueAt }
-                "random" -> visibleDue.shuffled(java.util.Random(now))
-                else -> {
-                    val risk = visibleDue.associate { it.item.id to Fsrs.retrievability(it.item, now) }
-                    visibleDue.sortedWith(compareBy({ risk[it.item.id] ?: 0.0 }, { it.item.dueAt }))
-                }
-            }
-        }
-        val contBookChapter by produceState<Pair<com.studyfriend.app.data.db.BookEntity, com.studyfriend.app.data.db.ChapterEntity>?>(
-            null,
-            tab,
-            visibleDue.isEmpty(),
+    if (isExpanded) {
+        Row(
+            Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            value = if (tab == 0 && visibleDue.isEmpty()) {
-                val book = repo.shelfFlow().first().firstOrNull {
-                    it.status == DbValues.BOOK_READY && it.lastReadAt != null && it.lastReadChapterId != null
+            Column(
+                modifier = Modifier
+                    .width(340.dp)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 12.dp)
+                    .testTag("review_left_summary"),
+            ) {
+                ReadingStatsCard(vm.stats, vm.goalMinutes)
+                if (vm.canUndo) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = {
+                            vm.undoLastReview {
+                                android.widget.Toast.makeText(
+                                    app, "已撤销上次评分", android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }) { Text("撤销上次评分") }
+                    }
                 }
-                book?.let { b -> repo.chapter(b.lastReadChapterId!!)?.let { ch -> b to ch } }
-            } else {
-                null
+                HeatMapCard(summary = vm.stats, goalMinutes = vm.goalMinutes)
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(top = 12.dp)
+                    .testTag("review_right_content"),
+            ) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Box(Modifier.widthIn(max = 480.dp)) {
+                        ReviewTabs(selected = vm.tab, onSelect = { vm.selectTab(it) })
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    content = renderTabItems,
+                )
             }
         }
-        val wrongRows by produceState<List<WrongRow>?>(initialValue = null, tab) {
-            if (tab == 1) value = loadWrongRows(repo)
-        }
-        var wrongExpandedKey by rememberSaveable { mutableStateOf<String?>(null) }
-
-        val termsData by produceState<TermsData?>(initialValue = null, tab) {
-            if (tab == 2) {
-                val rows = repo.chaptersWithTerms()
-                val groups = buildTermGroups(rows)
-                val dedupedByBook = rows.groupBy { it.bookId }.mapValues { (_, bookRows) ->
-                    dedupeBookTerms(
-                        bookRows.map { TermChapter(it.chapterTitle, KeyTermsCodec.decode(it.keyTermsJson), it.chapterId) },
-                        bookRows.map { it.chapterId },
-                    )
-                }
-                value = TermsData(groups, dedupedByBook)
-            }
-        }
-        var expandedTermChapter by rememberSaveable { mutableStateOf<String?>(null) }
-        val termScope = rememberCoroutineScope()
-        val termContext = LocalContext.current
-
+    } else {
+        // 窄屏/中等屏严格保留单一 LazyColumn，确保顺滑单轴滚动与测试树不变量
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
-            item(key = "stats_card") { ReadingStatsCard(stats, goalMinutes) }
-            // P1 复习两小招：一键撤销上次评分（有评分日志才显示；撤销后 refreshKey 触发列表与统计重查）
-            if (canUndo) {
+            item(key = "stats_card") { ReadingStatsCard(vm.stats, vm.goalMinutes) }
+            if (vm.canUndo) {
                 item(key = "undo_row") {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.End,
                     ) {
                         TextButton(onClick = {
-                            app.appScope.launch {
-                                val ok = repo.undoLastReview()
-                                withContext(Dispatchers.Main) {
-                                    if (ok) {
-                                        statsRefresh++
-                                        android.widget.Toast.makeText(
-                                            app, "已撤销上次评分", android.widget.Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
-                                }
+                            vm.undoLastReview {
+                                android.widget.Toast.makeText(
+                                    app, "已撤销上次评分", android.widget.Toast.LENGTH_SHORT,
+                                ).show()
                             }
                         }) { Text("撤销上次评分") }
                     }
                 }
             }
-            item(key = "heatmap_card") { HeatMapCard(summary = stats, goalMinutes = goalMinutes) }
-            item(key = "review_tabs") { ReviewTabs(selected = tab, onSelect = { tab = it }) }
-            when (tab) {
-                0 -> duePaneItems(
-                    sorted = sortedDue,
-                    now = now,
-                    sortMode = sortMode,
-                    onSortModeChange = setSortMode,
-                    contBookChapter = contBookChapter,
-                    onContinueRead = onContinueRead,
-                    onStart = { due ->
-                        // 会话状态写回切主线程（与项目线程纪律一致）
-                        app.appScope.launch {
-                            val s = buildSession(repo, due)
-                            withContext(Dispatchers.Main) { session = s }
-                        }
-                    },
-                )
-                1 -> wrongBookPaneItems(
-                    rows = wrongRows,
-                    expandedKey = wrongExpandedKey,
-                    onToggleExpand = { rowKey ->
-                        wrongExpandedKey = if (wrongExpandedKey == rowKey) null else rowKey
-                    },
-                    onRetest = { rows ->
-                        wrongSession = WrongSession(rows.first().bookTitle, rows)
-                    },
-                )
-                else -> termsPaneItems(
-                    data = termsData,
-                    expandedChapter = expandedTermChapter,
-                    onToggleChapter = { chKey ->
-                        expandedTermChapter = if (expandedTermChapter == chKey) null else chKey
-                    },
-                    onScheduleBookTerms = { g, deduped ->
-                        val tNow = System.currentTimeMillis()
-                        termScope.launch {
-                            repo.scheduleReviews(
-                                deduped.map { d ->
-                                    com.studyfriend.app.data.db.ReviewItemEntity(
-                                        bookId = g.bookId, chapterId = d.chapterId,
-                                        title = d.term, intervalIdx = 0, dueAt = tNow,
-                                        itemType = DbValues.ITEM_TERM,
-                                    )
-                                },
-                            )
-                            android.widget.Toast.makeText(
-                                termContext, "已加入 ${deduped.size} 个术语（重复的自动跳过）",
-                                android.widget.Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    },
-                )
-            }
+            item(key = "heatmap_card") { HeatMapCard(summary = vm.stats, goalMinutes = vm.goalMinutes) }
+            item(key = "review_tabs") { ReviewTabs(selected = vm.tab, onSelect = { vm.selectTab(it) }) }
+            renderTabItems()
         }
+    }
 }
 
 /** 统计卡数据（体验增量轮）：minutesByDay 一次查出后内存汇总；P1-⑤ byDay 供热力图复用 */
-private data class ReadingSummary(
+internal data class ReadingSummary(
     val todayMinutes: Int,
     val streakDays: Int,
     val totalMinutes: Int,
     val byDay: List<com.studyfriend.app.data.db.DayMinutes> = emptyList(),
 )
 
-private const val DEFAULT_GOAL_MINUTES = 30
+internal const val DEFAULT_GOAL_MINUTES = 30
 
 /** 时长展示：< 60 分钟显示「x 分钟」，满一小时起显示「x.x 小时」（0.1 小时这种读不懂的数不出现） */
 private fun formatMinutes(minutes: Int): String = when {
@@ -583,21 +492,7 @@ private fun ReviewTabs(selected: Int, onSelect: (Int) -> Unit) {
 }
 
 /** 评估会话：到期行 + 进页时固化的题目快照（空列表 = 无题退化单问） */
-private data class ReviewSession(val due: DueItem, val questions: List<QuizQuestion>)
-
-private suspend fun buildSession(repo: BookRepository, due: DueItem): ReviewSession {
-    // 批D：术语翻转卡——单题（问题=术语，答案=首现章的大白话解释），复用章评估流推进
-    if (due.item.itemType == com.studyfriend.app.data.db.DbValues.ITEM_TERM) {
-        val plain = repo.chapter(due.item.chapterId)?.keyTermsJson
-            ?.let { KeyTermsCodec.decode(it).firstOrNull { t -> t.term == due.item.title }?.plain }
-        return ReviewSession(
-            due,
-            listOf(QuizQuestion(q = due.item.title, a = plain ?: "（该术语的解释已随章重读更新）")),
-        )
-    }
-    val asset = repo.asset(due.item.chapterId)
-    return ReviewSession(due, QuizCodec.decode(asset?.quizJson))
-}
+internal data class ReviewSession(val due: DueItem, val questions: List<QuizQuestion>)
 
 // ---------- Tab 0：今日复习 ----------
 
@@ -812,13 +707,16 @@ private fun ReviewSessionPane(
         }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .align(Alignment.TopCenter)
+                .widthIn(max = AdaptiveDimens.MaxReadingWidth)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = onCancel) { Text("返回列表") }
             if (qs.isNotEmpty()) {
@@ -880,6 +778,7 @@ private fun ReviewSessionPane(
             )
         }
         VerdictButtons(previews, ::selfAssess)
+        }
     }
 }
 
@@ -931,7 +830,7 @@ private fun VerdictButton(
 // ---------- Tab 1：错题本（M5 契约 #1 + 学习闭环轮重测） ----------
 
 /** 错题行展示数据：题干从该章资产 quizJson 按 qIndex 回查；资产缺失 missing=true（计划 §2.3 文案） */
-private data class WrongRow(
+internal data class WrongRow(
     val bookId: Long,
     val bookTitle: String,
     val chapterTitle: String,
@@ -947,60 +846,7 @@ private data class WrongRow(
 )
 
 /** 错题重测会话（学习闭环轮）：整书的可重测错题（missing 行剔除） */
-private data class WrongSession(val bookTitle: String, val rows: List<WrongRow>)
-
-private suspend fun loadWrongRows(repo: BookRepository): List<WrongRow> {
-    val wrong = latestWrongAttempts(repo.wrongLatest())
-    if (wrong.isEmpty()) return emptyList()
-    val assetCache = HashMap<Long, List<QuizQuestion>>()
-    // 批D：讲解自问（source=NOTE）的题干从该章讲解卡 questionsJson 回查（qIndex-基线=卡内序号）
-    val noteQCache = HashMap<Long, List<CheckQuestion>>()
-    return wrong.map { w ->
-        if (w.source == "NOTE") {
-            val qs = noteQCache.getOrPut(w.chapterId) {
-                repoNotesOnce(repo, w.chapterId)
-            }
-            val q = qs.getOrNull(w.qIndex - DbValues.NOTE_Q_BASE)
-            WrongRow(
-                bookId = w.bookId,
-                bookTitle = w.bookTitle,
-                chapterTitle = w.chapterTitle,
-                chapterId = w.chapterId,
-                qIndex = w.qIndex,
-                source = w.source,
-                question = q?.q?.takeIf { it.isNotBlank() } ?: "讲解自问（原讲解已更新）",
-                correctAnswer = q?.a ?: "",
-                explain = "",
-                myAnswer = w.answer,
-                feedback = w.feedback,
-                missing = q == null,
-            )
-        } else {
-            val qs = assetCache.getOrPut(w.chapterId) {
-                QuizCodec.decode(repo.asset(w.chapterId)?.quizJson)
-            }
-            val q = qs.getOrNull(w.qIndex)
-            WrongRow(
-                bookId = w.bookId,
-                bookTitle = w.bookTitle,
-                chapterTitle = w.chapterTitle,
-                chapterId = w.chapterId,
-                qIndex = w.qIndex,
-                source = w.source,
-                question = q?.q?.takeIf { it.isNotBlank() } ?: "第 ${w.qIndex + 1} 题",
-                correctAnswer = q?.a ?: "",
-                explain = q?.explain ?: "",
-                myAnswer = w.answer,
-                feedback = w.feedback,
-                missing = q == null,
-            )
-        }
-    }
-}
-
-/** 批D：讲解自问题干回查——该章全部讲解卡的 check_questions 顺序展平（与生成页同序） */
-private suspend fun repoNotesOnce(repo: BookRepository, chapterId: Long): List<CheckQuestion> =
-    repo.notesOnce(chapterId).flatMap { decodeCheckQuestions(it.questionsJson) }
+internal data class WrongSession(val bookTitle: String, val rows: List<WrongRow>)
 
 private fun LazyListScope.wrongBookPaneItems(
     rows: List<WrongRow>?,
@@ -1097,13 +943,16 @@ private fun WrongSessionPane(
     val rows = session.rows
     val finished = idx >= rows.size
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .align(Alignment.TopCenter)
+                .widthIn(max = AdaptiveDimens.MaxReadingWidth)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = onDone) { Text("退出重测") }
             if (!finished) {
@@ -1162,12 +1011,13 @@ private fun WrongSessionPane(
                 }
             }
         }
+        }
     }
 }
 
 // ---------- Tab 2：术语卡盒（学习闭环轮） ----------
 
-private data class TermsData(
+internal data class TermsData(
     val groups: List<TermBookGroup>,
     val dedupedByBook: Map<Long, List<DedupedTerm>>,
 )

@@ -19,18 +19,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -40,8 +44,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.sync.WebDavConfig
 import com.studyfriend.app.data.tts.TtsModelManager
 import com.studyfriend.app.ui.components.SectionCard
 
@@ -332,9 +338,200 @@ fun SettingsScreen(
                 }
             }
 
+            WebDavSection(vm)
             BackupSection(vm)
         }
     }
+    WebDavConfigDialog(vm)
+}
+
+/** 云同步（WebDAV，第 2 期）：手机与平板双向增量同步进度、书签、批注、FSRS 与插图 */
+@Composable
+private fun WebDavSection(vm: SettingsViewModel) {
+    val cfg = vm.webDavConfig
+    val lastSyncText = remember(cfg.lastSyncAt, cfg.lastSummary) {
+        if (cfg.lastSyncAt <= 0L) {
+            null
+        } else {
+            val timeStr = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date(cfg.lastSyncAt))
+            if (cfg.lastSummary.isBlank()) "上次同步：$timeStr" else "上次同步 $timeStr · ${cfg.lastSummary}"
+        }
+    }
+    SectionCard {
+        Text("云同步（WebDAV）", style = MaterialTheme.typography.labelLarge)
+        Text(
+            if (cfg.isConfigured) {
+                "已连接：${cfg.username} · 目录 /${cfg.remoteDir}"
+            } else {
+                "通过坚果云等 WebDAV 服务在手机与平板间同步书架、阅读进度、批注、复习排期与插图（密码仅本机加密存储，不进导出文件）。"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        lastSyncText?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { vm.openWebDavDialog() },
+                enabled = !vm.syncBusy,
+            ) { Text("配置") }
+            Button(
+                onClick = { vm.syncWebDavNow() },
+                enabled = cfg.isConfigured && !vm.syncBusy,
+            ) { Text(if (vm.syncBusy) "同步中…" else "立即同步") }
+        }
+        if (vm.syncBusy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            vm.syncProgressText?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        vm.syncMessage?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (vm.syncIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WebDavConfigDialog(vm: SettingsViewModel) {
+    if (!vm.showWebDavDialog) return
+    val cfg = vm.webDavConfig
+    var url by remember(vm.showWebDavDialog) { mutableStateOf(cfg.serverUrl) }
+    var username by remember(vm.showWebDavDialog) { mutableStateOf(cfg.username) }
+    var password by remember(vm.showWebDavDialog) { mutableStateOf("") }
+    var remoteDir by remember(vm.showWebDavDialog) {
+        mutableStateOf(cfg.remoteDir.ifBlank { WebDavConfig.DEFAULT_REMOTE_DIR })
+    }
+    var syncFigures by remember(vm.showWebDavDialog) { mutableStateOf(cfg.syncFigures) }
+    val fieldShape = RoundedCornerShape(12.dp)
+
+    AlertDialog(
+        onDismissRequest = { vm.closeWebDavDialog() },
+        title = {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("WebDAV 配置", style = MaterialTheme.typography.titleLarge)
+                IconButton(
+                    onClick = { vm.closeWebDavDialog() },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp))
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilterChip(
+                    selected = url.trim().equals(WebDavConfig.JIANGUOYUN_URL, ignoreCase = true),
+                    onClick = {
+                        url = WebDavConfig.JIANGUOYUN_URL
+                        if (remoteDir.isBlank()) remoteDir = WebDavConfig.DEFAULT_REMOTE_DIR
+                    },
+                    label = { Text("填入坚果云地址") },
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("服务器地址") },
+                    placeholder = { Text(WebDavConfig.JIANGUOYUN_URL) },
+                    singleLine = true,
+                    shape = fieldShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("账号（邮箱）") },
+                    singleLine = true,
+                    shape = fieldShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("应用密码") },
+                    placeholder = {
+                        Text(if (cfg.hasPassword) "已保存密码，留空保持不变" else "坚果云请填安全设置生成的应用密码")
+                    },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    shape = fieldShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = remoteDir,
+                    onValueChange = { remoteDir = it },
+                    label = { Text("云端目录名") },
+                    singleLine = true,
+                    shape = fieldShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("同步插图文件", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "关闭则只同步文字、批注与进度",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = syncFigures, onCheckedChange = { syncFigures = it })
+                }
+                if (vm.webDavTesting) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                vm.webDavTestResult?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (vm.webDavTestError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = { vm.testWebDavConnection(url, username, password, remoteDir) },
+                    enabled = !vm.webDavTesting && url.isNotBlank() && username.isNotBlank() &&
+                        (password.isNotBlank() || cfg.hasPassword),
+                ) { Text("测试连接") }
+                Button(
+                    onClick = { vm.saveWebDavConfig(url, username, password, remoteDir, syncFigures) },
+                    enabled = url.isNotBlank() && username.isNotBlank() && (password.isNotBlank() || cfg.hasPassword),
+                ) { Text("保存") }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { vm.closeWebDavDialog() }) { Text("取消") }
+        },
+    )
 }
 
 /** 备份与恢复（数据安全轮）：SAF 选位置导出 JSON / 选文件校验后确认整库替换 */

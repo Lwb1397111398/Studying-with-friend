@@ -11,9 +11,16 @@ import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.BackupException
 import com.studyfriend.app.data.BackupManager
 import com.studyfriend.app.data.BackupSummary
+import com.studyfriend.app.data.DiagLog
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.sync.OkHttpWebDavClient
+import com.studyfriend.app.data.sync.WebDavConfig
+import com.studyfriend.app.data.sync.WebDavException
+import com.studyfriend.app.data.sync.WebDavSyncEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 设置页（瘦身版）：模型类配置全部移入「模型」页（ModelsScreen），这里只剩
@@ -172,6 +179,162 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     /** 待确认恢复：所选文件 + 预览统计 */
     data class PendingRestore(val uri: Uri, val summary: BackupSummary)
 
+    // —— WebDAV 云同步（第 2 期：坚果云等双端增量同步）——
+
+    var webDavConfig by mutableStateOf(WebDavConfig())
+        private set
+    var showWebDavDialog by mutableStateOf(false)
+        private set
+    var webDavTesting by mutableStateOf(false)
+        private set
+    var webDavTestResult by mutableStateOf<String?>(null)
+        private set
+    var webDavTestError by mutableStateOf(false)
+        private set
+    var syncBusy by mutableStateOf(false)
+        private set
+    var syncProgressText by mutableStateOf<String?>(null)
+        private set
+    var syncMessage by mutableStateOf<String?>(null)
+        private set
+    var syncIsError by mutableStateOf(false)
+        private set
+
+    fun openWebDavDialog() {
+        webDavTestResult = null
+        webDavTestError = false
+        showWebDavDialog = true
+    }
+
+    fun closeWebDavDialog() {
+        showWebDavDialog = false
+    }
+
+    fun testWebDavConnection(
+        serverUrl: String,
+        username: String,
+        passwordInput: String,
+        remoteDir: String,
+    ) {
+        if (webDavTesting) return
+        webDavTesting = true
+        webDavTestResult = null
+        webDavTestError = false
+        viewModelScope.launch {
+            try {
+                val url = serverUrl.trim()
+                val user = username.trim()
+                val pass = passwordInput.ifBlank { repo.decryptWebDavPasswordOrNull().orEmpty() }
+                if (url.isBlank() || user.isBlank() || pass.isBlank()) {
+                    webDavTestError = true
+                    webDavTestResult = "请先填好服务器地址、账号和密码"
+                    return@launch
+                }
+                val client = OkHttpWebDavClient(url, user, pass, remoteDir)
+                client.testConnection()
+                webDavTestError = false
+                webDavTestResult = "连接成功！"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WebDavException) {
+                webDavTestError = true
+                webDavTestResult = e.message ?: "连接失败"
+            } catch (e: Exception) {
+                webDavTestError = true
+                webDavTestResult = "连接失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                webDavTesting = false
+            }
+        }
+    }
+
+    fun saveWebDavConfig(
+        serverUrl: String,
+        username: String,
+        passwordInput: String,
+        remoteDir: String,
+        syncFigures: Boolean,
+    ) {
+        viewModelScope.launch {
+            repo.saveWebDavConfig(
+                serverUrl = serverUrl,
+                username = username,
+                passwordPlain = passwordInput.takeIf { it.isNotBlank() },
+                remoteDir = remoteDir,
+                syncFigures = syncFigures,
+            )
+            webDavConfig = repo.loadWebDavConfig()
+            showWebDavDialog = false
+            syncMessage = "WebDAV 配置已保存"
+            syncIsError = false
+        }
+    }
+
+    fun syncWebDavNow() {
+        if (syncBusy) return
+        syncBusy = true
+        syncProgressText = "正在连接 WebDAV…"
+        syncMessage = null
+        syncIsError = false
+        viewModelScope.launch {
+            try {
+                val cfg = repo.loadWebDavConfig()
+                if (!cfg.isConfigured) {
+                    syncIsError = true
+                    syncMessage = "请先配置 WebDAV 地址、账号和应用密码"
+                    return@launch
+                }
+                val pass = repo.decryptWebDavPasswordOrNull()
+                if (pass.isNullOrBlank()) {
+                    syncIsError = true
+                    syncMessage = "WebDAV 密码未能解密或尚未填写，请点「配置」重填密码"
+                    return@launch
+                }
+                val app = getApplication<StudyApp>()
+                val client = OkHttpWebDavClient(cfg.serverUrl, cfg.username, pass, cfg.remoteDir)
+                val engine = WebDavSyncEngine(
+                    db = app.database,
+                    filesDir = app.filesDir,
+                    transport = client,
+                    syncFigures = cfg.syncFigures,
+                )
+                val report = engine.sync { p ->
+                    syncProgressText = if (p.detail.isBlank()) p.stage else "${p.stage}：${p.detail}"
+                }
+                val summary = report.toSummaryText()
+                repo.saveWebDavLastSync(report.syncedAt, summary)
+                webDavConfig = repo.loadWebDavConfig()
+                syncIsError = false
+                syncMessage = "同步完成：$summary"
+                refreshAfterSync()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WebDavException) {
+                DiagLog.e("WebDavSync", "同步失败", e)
+                syncIsError = true
+                syncMessage = e.message ?: "同步失败"
+            } catch (e: Exception) {
+                DiagLog.e("WebDavSync", "同步异常", e)
+                syncIsError = true
+                syncMessage = "同步失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                syncBusy = false
+                syncProgressText = null
+            }
+        }
+    }
+
+    private suspend fun refreshAfterSync() {
+        themeMode = repo.themeMode()
+        ttsRate = repo.ttsRate()
+        detailLevel = repo.detailLevel()
+        reviewReminder = repo.reviewReminderEnabled()
+        ttsEngine = repo.ttsEngineMode()
+        ttsEdgeVoice = repo.ttsEdgeVoice()
+        dailyGoal = repo.readDailyGoalMinutes()
+        refreshSummary()
+    }
+
     // —— 诊断日志导出（数据安全轮）——
 
     /** 导出诊断日志到 SAF 选定位置（最近 7 天合并为一个 txt，发给 AI 排障用） */
@@ -232,6 +395,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { dailyGoal = repo.readDailyGoalMinutes() }
         viewModelScope.launch { ttsEngine = repo.ttsEngineMode() }
         viewModelScope.launch { ttsEdgeVoice = repo.ttsEdgeVoice() }
+        viewModelScope.launch { webDavConfig = repo.loadWebDavConfig() }
         refreshTtsModel()
         // 下载结束（成功/失败/中断）后刷新就绪状态与已下字节
         viewModelScope.launch {

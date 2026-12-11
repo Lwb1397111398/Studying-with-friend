@@ -30,11 +30,15 @@ data/study/RoughReadRunner.kt   join 模式改造 + gate 注入（与讲解共�
 data/study/RoughReadPlanner.kt  AiClientChatJsonFn 注入点 + 共享顶层 jsonEsc
 data/db/Daos.kt                 ParaNoteDao：byChapterFlow/byChapterOnce/deleteByParaIds/deleteById
 StudyApp.kt                     database/appScope/aiGate/settingsRepo + 双 Runner 注入
-ui/screens/ReadScreen.kt        NoteBar 四态 + NoteCard + 锚段卡片挂载 + force 确认框
+ui/components/AiStreamBlock.kt 共用流式 AI 对话状态机与 ThinkingFoldBlock/AiStreamingBubble/AiStreamErrorBlock（100ms 节流+思考完成自动折叠）
+ui/screens/QuickQaSheet.kt     随手问内容（QuickQaContent，抽屉与平板右侧伴读分栏双态复用+侧栏内历史切屏）
+ui/screens/ReNoteSheet.kt      换个讲法内容（ReNoteContent，抽屉与平板右侧伴读分栏双态复用）
+ui/screens/ReadScreen.kt        NoteBar 四态 + NoteCard + 锚段卡片挂载 + force 确认框（托管至 ReadViewModel）
 assets/prompts/explain_note.txt 搭子人格 + user 字段说明 + JSON 规格（300~600 字主体/check_questions 0~3）
 test/.../NoteModelsTest.kt      12 例（枚举 5 / 截断 1 / 解析 5 / codec 1）
 test/.../NotePlannerTest.kt     10 例（Robolectric+真内存库+FakeChat 按 NotePlan.serializer() 分流）
 test/.../NoteRunnerGateTest.kt  3 例（Gate 互斥 2 + 自替换 1）
+test/.../AiStreamBlockTest.kt   3 例（ThinkingFoldBlock 流式/完成点击展开收起 + ErrorBlock 回调）
 test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 ```
 
@@ -83,4 +87,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-06 · 第 1 期讲解修复与弹层打磨：`NotePlanner` 修复 `GROUP` 组后文上下文错取 `anchor.idx + 1`（改用 `unit.members.maxOf { it.idx } + 1`）；`QuickQaSheet`/`ReNoteSheet` 补显式 `×` 关闭按钮且 `ReNoteSheet` 正文升级 `MdText` 渲染；`NoteCard` 圆角统调 12dp 并对齐 16dp 水平边距。
+2026-12-11 · 第 2 期抽取流式与思考折叠共用组件并支持平板侧栏复用：新增 `ui/components/AiStreamBlock.kt` 统一随手问与换个讲法的 100ms 节流流式、思考折叠及错误重试状态机；抽取 `QuickQaContent`/`ReNoteContent` 同步供 `ModalBottomSheet` 与平板伴读侧栏复用，并补 `AiStreamBlockTest`（3 例）。

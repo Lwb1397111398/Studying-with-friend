@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -111,36 +112,37 @@ internal fun ReadTocSheetContent(
     onDismiss: () -> Unit = {},
     onOpenSearch: (() -> Unit)? = null,
     onOpenBookDetail: (() -> Unit)? = null,
+    isSidePanel: Boolean = false,
 ) {
     val noteMemos = memos.filter { it.memo.kind != ParaMemoEntity.KIND_DOUBT }
     val doubtMemos = memos.filter { it.memo.kind == ParaMemoEntity.KIND_DOUBT }
     Column(
-        Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding(),
+        if (isSidePanel) Modifier.fillMaxSize() else Modifier.fillMaxWidth().navigationBarsPadding(),
     ) {
         // —— 目录（占上半，可滚）——
         // 显式关闭按钮（第八波装机实录）：sheet 点 scrim/下拉关闭手势本机实测无效，
-        // 抽屉又没有其他出口（BACK 除外），标题行右侧给个可见的 ×
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "目录",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.padding(horizontal = 8.dp).size(36.dp),
+        // 抽屉又没有其他出口（BACK 除外），标题行右侧给个可见的 ×；侧栏模式下由外层伴读顶栏统一承接标题与关闭
+        if (!isSidePanel) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    Icons.Filled.Close,
-                    contentDescription = "关闭",
-                    modifier = Modifier.size(22.dp),
+                Text(
+                    "目录",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.padding(horizontal = 8.dp).size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "关闭",
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
             }
         }
         if (onOpenSearch != null || onOpenBookDetail != null) {
@@ -177,7 +179,7 @@ internal fun ReadTocSheetContent(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 320.dp),
+                    .let { if (isSidePanel) it.weight(0.45f) else it.heightIn(max = 320.dp) },
             ) {
                 items(chapters, key = { it.id }) { ch ->
                     val current = ch.id == currentChapterId
@@ -280,7 +282,7 @@ internal fun ReadTocSheetContent(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 220.dp),
+                            .let { if (isSidePanel) it.weight(0.55f) else it.heightIn(max = 220.dp) },
                     ) {
                         items(bookmarks, key = { it.bookmark.id }) { bm ->
                             Row(
@@ -329,7 +331,7 @@ internal fun ReadTocSheetContent(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 240.dp),
+                            .let { if (isSidePanel) it.weight(0.55f) else it.heightIn(max = 240.dp) },
                     ) {
                         items(tabList, key = { it.memo.id }) { m ->
                             Row(
@@ -364,6 +366,6 @@ internal fun ReadTocSheetContent(
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(if (isSidePanel) 8.dp else 24.dp))
     }
 }

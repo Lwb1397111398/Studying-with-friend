@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -53,6 +54,9 @@ import com.studyfriend.app.mindmap.TreeText
 import com.studyfriend.app.ui.components.MapController
 import com.studyfriend.app.ui.components.MdText
 import com.studyfriend.app.ui.components.MindMapPanel
+import com.studyfriend.app.ui.theme.AdaptiveDimens
+import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
+import com.studyfriend.app.ui.theme.ReadableWidthBox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -150,17 +154,28 @@ fun BookOverviewScreen(
             }
             when {
                 payload != null -> {
-                    SegmentedTabs(titles = listOf("总览", "总导图", "主线"), selectedIndex = tab, onSelect = { tab = it })
+                    val isExpanded = LocalWindowWidthSizeClass.current.isExpanded
+                    if (isExpanded) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Box(Modifier.widthIn(max = 420.dp)) {
+                                SegmentedTabs(titles = listOf("总览", "总导图", "主线"), selectedIndex = tab, onSelect = { tab = it })
+                            }
+                        }
+                    } else {
+                        SegmentedTabs(titles = listOf("总览", "总导图", "主线"), selectedIndex = tab, onSelect = { tab = it })
+                    }
                     when (tab) {
-                        0 -> MdText(
-                            payload.overviewMd,
-                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-                        )
+                        0 -> Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                            ReadableWidthBox(AdaptiveDimens.MaxReadingWidth) {
+                                MdText(payload.overviewMd)
+                            }
+                        }
                         1 -> OverviewMindmapPane(payload.treeText, bookTitle, bookId, onOpenChapter, Modifier.fillMaxSize())
-                        else -> MdText(
-                            payload.mainlineMd,
-                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-                        )
+                        else -> Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                            ReadableWidthBox(AdaptiveDimens.MaxReadingWidth) {
+                                MdText(payload.mainlineMd)
+                            }
+                        }
                     }
                 }
                 !overviewLoaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -207,11 +222,15 @@ private fun OverviewGeneratePane(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = AdaptiveDimens.MaxReadingWidth)
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
         when (val s = state) {
             // 排队等待中（体验增量轮）：前一个 AI 任务释放全局锁后自动开跑
             is OverviewRunState.Queued -> if (s.bookId == bookId) {
@@ -262,6 +281,7 @@ private fun OverviewGeneratePane(
                 )
                 Button(onClick = onStart, enabled = summarizedCount >= 2) { Text("让搭子通览全书") }
             }
+        }
         }
     }
 }

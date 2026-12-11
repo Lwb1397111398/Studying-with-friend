@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -105,7 +106,11 @@ fun StudyFriendTheme(
             }
         }
     }
-    CompositionLocalProvider(LocalDarkTheme provides darkTheme) {
+    val widthClass = WindowWidthSizeClass.fromWidth(LocalConfiguration.current.screenWidthDp.dp)
+    CompositionLocalProvider(
+        LocalDarkTheme provides darkTheme,
+        LocalWindowWidthSizeClass provides widthClass,
+    ) {
         MaterialTheme(
             colorScheme = if (darkTheme) DarkColors else LightColors,
             typography = ReadingTypography,

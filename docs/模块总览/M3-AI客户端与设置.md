@@ -25,13 +25,14 @@
 | JSON 剥壳与修复重试 | — | stripFence + 配平扫描；chatJson 失败重试 1 次（空正文翻倍 maxTokens + 换提示）。**P0-② 降档梯子**（借鉴 bilingual_book_maker，MIT）：`ChatRequest.jsonMode=true` 时请求体带 `response_format={"type":"json_object"}`（OpenAI 兼容 JSON mode）；网关 400/422 拒收或解析/校验不过 → 自动降纯 prompt 档（被拒档位本轮不重打），已有输出作 assistant 上下文带入；`validate` 钩子对解析结果做结构校验、失败带纠正语重试一次。`jsonMode=false` 调用方行为与旧版逐字节一致（签名 validate 在 onDelta 前，尾随 lambda 语义不变）。当前唯一消费方：QuizJudge 判卷 |
 | AI 运行日志（2026-11-28） | 设置页入口二级页（Routes.AILOG，AiLogScreen） | 老板诉求「以前完全不知道 AI 有没有运转、速度如何」——`AiLogBus` 内存态日志中枢，埋点收口在 `AiClient.chat`：begin（RPM 排队中可见）→ streaming（首字延迟/实时字数/字/秒）→ finish（完成/失败）或 cancel；`ChatRequest.source` 来源标签（粗读/段落讲解/随手问/章末总结/全书总览/AI 判卷/换个讲法/连通测试/视觉四类）由 12 处构造点传入；chatJson 降档重试落多条=真实反映打了几次请求。日志页每卡显状态徽章+统计行+流式正文（尾部截 3000 字符，点开全文），活跃时 250ms 跳动刷新；条数上限 50 裁最旧；完成时顺手写一行 DiagLog（`AiCall` 标签，导出诊断日志带每次调用耗时字数）。纯内存不落库 |
 | 思考强度（2026-11-28） | 模型页编辑弹层（温度行下） | 档案级四档 FilterChip：默认/低/中/高（`LlmProfile.reasoningEffort`，默认空=不发参数，旧档案 JSON 缺字段自动回默认）。非空时请求体带 `reasoning_effort`（OpenAI 兼容口径，中转站透传最广；不支持的端点一般忽略未知参数，报错把档案调回「默认」即可）。仅文本链路消费：粗读/粗读归并/段落讲解/章末总结/全书总览/随手问/换个讲法/AI 判卷/连通测试 9 处构造点经 `ResolvedLlm` 透传；视觉转写不传（纯提取任务+部分视觉模型拒收） |
+| 云同步（WebDAV，第 2 期） | 设置页（`SettingsScreen` 云同步卡 + 配置弹窗） | **运作流程**：用户填写服务器地址（内置「坚果云」快捷填充 `https://dav.jianguoyun.com/dav/`）、账号、应用密码与远端目录 `StudyFriend` → `SettingsRepository.saveWebDavConfig` 将密码交 `SecretStore` 加密后存 `webdav_password_enc`（`_enc` 后缀随 `BackupManager.SETTING_ENC_SUFFIX` 自动排除导出/恢复）；点击「测试连接」走 `SettingsViewModel.testWebDavConnection` 调用 `OkHttpWebDavClient.testConnection()`；点击「立即同步」先检查并按需保存改动再跑 `WebDavSyncEngine.sync()`，实时推送进度并写回 `webdav_last_sync_at`/`webdav_last_sync_summary`，失败同步记入 `DiagLog`。 |
 
 ## 关键文件
 
 ```
 data/LlmProfiles.kt            （新）LlmProfile/LlmAssign/LlmRole/ResolvedLlm/LlmSettings 数据类
 data/SettingsRepository.kt     loadLlm/saveProfile/deleteProfile/saveAssign/resolveLlm/seedMainProfile（测试）
-                               + migrateLegacyLlmIfNeeded（一次性迁移）+ buildVisionTranscribers（改档案源）
+                               + migrateLegacyLlmIfNeeded（迁移）+ loadWebDavConfig/saveWebDavConfig/decryptWebDavPasswordOrNull（第 2 期）
 data/ai/AiClient.kt            SSE 客户端 + listModels/normalizeModelsUrl（查找模型底层）
 data/ai/AiLogBus.kt            （新）AI 运行日志中枢：begin/streaming/delta/finish/cancel + snapshots StateFlow
 data/ai/AiRateLimiter.kt       全局 RPM 限流（2026-11-22 第九波）
@@ -40,7 +41,8 @@ data/ai/SecretStore.kt         接口 + KeyStoreSecretStore + FakeSecretStore（
 ui/screens/ModelsViewModel.kt  （重写）档案列表/编辑弹层状态机（ProfileEditor）/指派/查找/测试连接/OCR
 ui/screens/ModelsScreen.kt     （重写）三张书房卡 + 编辑弹层（12dp 圆角输入）+ 指派选择弹层 + 模型选择弹层
 ui/components/SectionCard.kt   （新）书房分区卡共用组件（设置页/模型页）
-ui/screens/SettingsViewModel.kt refreshSummary 改读 loadLlm（主力模型名/Key 状态/讲解/视觉摘要）
+ui/screens/SettingsViewModel.kt refreshSummary + WebDAV 配置/连通测试/同步进度状态机（webdav_password_enc 加密持久化）
+ui/screens/SettingsScreen.kt    设置页主列表（720dp 居中）+ 云同步（WebDAV）卡片与坚果云预设配置弹窗
 ui/screens/AiLogScreen.kt      （新）AI 运行日志页：状态徽章+统计行+流式正文，250ms 活跃跳动刷新
 data/study/NotePlanner.kt      resolveLlm(NOTE)（讲解档案；落库记实际模型供缓存判定）
 data/study/RoughReadPlanner.kt 逐块批注 resolveLlm(NOTE)；章级归并 resolveLlm(MAIN)
@@ -86,4 +88,4 @@ test/.../AiClientTest.kt       14 用例（listModels 解析/裸数组容错/脏
 
 ## 最后更新
 
-2026-12-06 · 第 1 期设置/模型/AI 日志打磨：`SettingsScreen` 修复语速拖动滑块旧值回弹（加 `vm.ttsRate` key）、收紧每日目标步进按钮并给恢复确认加错误红警示；`ModelsScreen` 修 `VISION2`「不启用」副文案，档案抽屉补显式 `×` 与键盘/导航栏避让；`AiLogScreen` 改带图标 `EmptyState` 与平板 720dp 列宽收敛。
+2026-12-11 · 第 2 期接入 WebDAV 云同步配置与交互：`SettingsRepository` 新增 `webdav_password_enc`（`_enc` 密钥排除备份）及 6 个 WebDAV 配置键；`SettingsViewModel` 与 `SettingsScreen` 补全云同步卡、坚果云预设、密文密码框、测试连接与同步进度条；720dp 宽屏居中收口。
