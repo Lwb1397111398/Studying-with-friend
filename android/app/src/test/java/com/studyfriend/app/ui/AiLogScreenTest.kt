@@ -1,0 +1,151 @@
+package com.studyfriend.app.ui
+
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import com.studyfriend.app.data.ai.AiLogSession
+import com.studyfriend.app.data.ai.AiLogState
+import com.studyfriend.app.ui.screens.AiLogCard
+import com.studyfriend.app.ui.screens.timingLine
+import com.studyfriend.app.ui.screens.volumeLine
+import com.studyfriend.app.ui.theme.StudyFriendTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * AI 日志卡片（2026-12-12 美化轮）：锁住老板要的三件事——
+ * 思考中看得见、出正文后思考自动收起只留正文、收起后点一下还能翻回来看。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AiLogScreenTest {
+
+    @get:Rule
+    val compose = createComposeRule()
+
+    private fun session(
+        state: AiLogState,
+        thinking: String = "",
+        text: String = "",
+        thinkFirstMs: Long? = null,
+        firstDeltaMs: Long? = null,
+        endMs: Long? = null,
+        chars: Int = text.length,
+        totalTokens: Int = 0,
+    ) = AiLogSession(
+        id = 1L,
+        source = "段落讲解",
+        model = "doubao-seed",
+        state = state,
+        startMs = 1_000L,
+        connectMs = 1_100L,
+        firstDeltaMs = firstDeltaMs,
+        endMs = endMs,
+        thinkFirstMs = thinkFirstMs,
+        thinking = thinking,
+        text = text,
+        chars = chars,
+        totalTokens = totalTokens,
+    )
+
+    @Test
+    fun thinking_isVisibleWhileStillThinking() {
+        compose.setContent {
+            StudyFriendTheme {
+                AiLogCard(
+                    s = session(
+                        state = AiLogState.STREAMING,
+                        thinking = "先看善意取得的构成要件",
+                        thinkFirstMs = 1_200L,
+                    ),
+                    nowMs = 4_400L,
+                )
+            }
+        }
+        compose.onNodeWithText("先看善意取得的构成要件").assertExists()
+        compose.onNodeWithText("搭子正在想…", substring = true).assertExists()
+    }
+
+    @Test
+    fun thinking_autoCollapsesOnceBodyArrives() {
+        compose.setContent {
+            StudyFriendTheme {
+                AiLogCard(
+                    s = session(
+                        state = AiLogState.STREAMING,
+                        thinking = "先看善意取得的构成要件",
+                        text = "本段讲善意取得",
+                        thinkFirstMs = 1_200L,
+                        firstDeltaMs = 6_600L,
+                    ),
+                    nowMs = 7_000L,
+                )
+            }
+        }
+        // 思考正文默认收起，只留一行摘要 + 正文
+        compose.onNodeWithText("先看善意取得的构成要件").assertDoesNotExist()
+        compose.onNodeWithText("已思考", substring = true).assertExists()
+        compose.onNodeWithText("本段讲善意取得", substring = true).assertExists()
+    }
+
+    @Test
+    fun collapsedThinking_canBeReopenedByTap() {
+        compose.setContent {
+            StudyFriendTheme {
+                AiLogCard(
+                    s = session(
+                        state = AiLogState.DONE,
+                        thinking = "第 311 条三个要件",
+                        text = "正文",
+                        thinkFirstMs = 1_200L,
+                        firstDeltaMs = 6_600L,
+                        endMs = 9_000L,
+                    ),
+                    nowMs = 9_500L,
+                )
+            }
+        }
+        compose.onNodeWithText("第 311 条三个要件").assertDoesNotExist()
+        compose.onNodeWithText("已思考", substring = true).performClick()
+        compose.onNodeWithText("第 311 条三个要件").assertExists()
+    }
+
+    @Test
+    fun noticeCard_showsStopReasonWithoutFailurePrefix() {
+        val s = session(
+            state = AiLogState.ERROR,
+            thinkFirstMs = null,
+        ).copy(
+            source = "已自动停止",
+            isNotice = true,
+            error = "渠道额度已耗尽，整批任务已停止",
+        )
+        assertEquals("渠道额度已耗尽，整批任务已停止", timingLine(s, 10_000L))
+        compose.setContent {
+            StudyFriendTheme { AiLogCard(s = s, nowMs = 10_000L) }
+        }
+        compose.onNodeWithText("已停止").assertExists()
+        compose.onNodeWithText("渠道额度已耗尽，整批任务已停止").assertExists()
+    }
+
+    @Test
+    fun timingLine_queuedTellsHowLongItHasBeenWaiting() {
+        val s = session(state = AiLogState.QUEUED)
+        assertTrue(timingLine(s, 3_000L).startsWith("已提交，等待发出 2.0秒"))
+    }
+
+    @Test
+    fun volumeLine_hidesWhenNothingToShow_andShowsTokensWhenAvailable() {
+        assertNull(volumeLine(session(state = AiLogState.QUEUED)))
+        val done = session(state = AiLogState.DONE, text = "一二三四", totalTokens = 1_200)
+        val line = volumeLine(done)
+        assertTrue(line!!.contains("共 4 字"))
+        assertTrue(line.contains("1200 tok"))
+    }
+}

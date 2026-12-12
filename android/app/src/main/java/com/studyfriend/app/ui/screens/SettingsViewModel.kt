@@ -52,50 +52,6 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     var dailyGoal by mutableStateOf(SettingsRepository.DEFAULT_READ_GOAL)
         private set
 
-    /** AI 最大并发（2026-12-11）：可并发的批量任务在途请求上限，1 = 全串联；步进即点即存 */
-    var aiConcurrency by mutableStateOf(com.studyfriend.app.data.ai.AiConcurrency.DEFAULT)
-        private set
-
-    fun changeAiConcurrency(n: Int) {
-        val clamped = n.coerceIn(
-            com.studyfriend.app.data.ai.AiConcurrency.MIN,
-            com.studyfriend.app.data.ai.AiConcurrency.MAX,
-        )
-        if (clamped == aiConcurrency) return
-        aiConcurrency = clamped
-        viewModelScope.launch {
-            try {
-                repo.saveAiMaxConcurrency(clamped)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 保存失败静默，重进回读真实值
-            }
-        }
-    }
-
-    /** 讲解批大小（2026-12-12 请求合并）：一次请求打包几个讲解单元，1 = 逐单元旧行为 */
-    var noteBatch by mutableStateOf(com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_DEFAULT)
-        private set
-
-    fun changeNoteBatch(n: Int) {
-        val clamped = n.coerceIn(
-            com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_MIN,
-            com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_MAX,
-        )
-        if (clamped == noteBatch) return
-        noteBatch = clamped
-        viewModelScope.launch {
-            try {
-                repo.saveAiNoteBatch(clamped)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 保存失败静默，重进回读真实值
-            }
-        }
-    }
-
     fun changeDailyGoal(min: Int) {
         val clamped = min.coerceIn(SettingsRepository.READ_GOAL_MIN, SettingsRepository.READ_GOAL_MAX)
         if (clamped == dailyGoal) return
@@ -235,8 +191,8 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                     reviewReminder = repo.reviewReminderEnabled()
                     ttsEngine = repo.ttsEngineMode()
                     ttsEdgeVoice = repo.ttsEdgeVoice()
-                    aiConcurrency = repo.aiMaxConcurrency()
-                    noteBatch = repo.aiNoteBatch()
+                    // AI 最大并发 / 讲解批大小由 AiLogViewModel 持有；它在每次进入「AI」页时
+                    // 再读一次库（AiLogScreen 的 LaunchedEffect），所以恢复备份后进页即是新值
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -413,8 +369,6 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         ttsEngine = repo.ttsEngineMode()
         ttsEdgeVoice = repo.ttsEdgeVoice()
         dailyGoal = repo.readDailyGoalMinutes()
-        aiConcurrency = repo.aiMaxConcurrency()
-        noteBatch = repo.aiNoteBatch()
         refreshSummary()
     }
 
@@ -476,8 +430,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { ttsRate = repo.ttsRate() }
         viewModelScope.launch { reviewReminder = repo.reviewReminderEnabled() }
         viewModelScope.launch { dailyGoal = repo.readDailyGoalMinutes() }
-        viewModelScope.launch { aiConcurrency = repo.aiMaxConcurrency() }
-        viewModelScope.launch { noteBatch = repo.aiNoteBatch() }
+        // AI 最大并发 / 讲解批大小自 2026-12-12 起由 AiLogViewModel（AI 日志页）持有
         viewModelScope.launch { ttsEngine = repo.ttsEngineMode() }
         viewModelScope.launch { ttsEdgeVoice = repo.ttsEdgeVoice() }
         viewModelScope.launch { webDavConfig = repo.loadWebDavConfig() }

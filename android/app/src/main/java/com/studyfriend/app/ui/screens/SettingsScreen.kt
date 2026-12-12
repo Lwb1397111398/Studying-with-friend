@@ -56,13 +56,15 @@ import com.studyfriend.app.ui.components.SectionCard
 /**
  * 设置页（瘦身版）：模型类配置收进「模型」页，这里只剩模型入口卡片（显示当前
  * 生效状态）、讲解详略、应用更新。原来平铺的快速填入/视觉三组已删除。
+ *
+ * 2026-12-12 再瘦一轮：AI 运行日志升为一级 tab，连带「AI 最大并发」「讲解批大小」
+ * 两个请求节奏旋钮一起搬到日志页——设置页只管「一次配完就不动」的东西。
  */
 @Composable
 fun SettingsScreen(
     vm: SettingsViewModel,
     updateVm: UpdateViewModel,
     onOpenModels: () -> Unit,
-    onOpenAiLog: () -> Unit,
 ) {
     // 从模型页改完返回时刷新入口摘要
     LaunchedEffect(Unit) { vm.refreshSummary() }
@@ -113,39 +115,6 @@ fun SettingsScreen(
                         )
                     }
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "进入模型页")
-                }
-            }
-
-            // —— AI 运行日志入口（2026-11-28）：实时看 AI 有没有在干活、流式输出与速度 ——
-            SectionCard {
-                val aiLogs by com.studyfriend.app.data.ai.AiLogBus.snapshots.collectAsState()
-                val running = aiLogs.count {
-                    it.state == com.studyfriend.app.data.ai.AiLogState.QUEUED ||
-                        it.state == com.studyfriend.app.data.ai.AiLogState.STREAMING
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(onClick = onOpenAiLog)
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            if (running > 0) "AI 运行日志（进行中 $running 项）" else "AI 运行日志",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (running > 0) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            if (running > 0) "正在干活，点开实时看流式输出与速度"
-                            else "点开看每次 AI 调用的流式输出、首字速度与耗时",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "进入 AI 运行日志")
                 }
             }
 
@@ -266,89 +235,8 @@ fun SettingsScreen(
                 }
             }
 
-            // AI 最大并发（2026-12-11 老板诉求）：能并发的地方（全书分析按章并行、章内讲解
-            // 单元/粗读块并行）按这个数跑；只能串行的（章内粗读→讲解→总结、收尾全书总览）
-            // 一律照旧一个个来。1 = 全串联
-            SectionCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("AI 最大并发", style = MaterialTheme.typography.labelLarge)
-                        Text(
-                            "全书一键分析、一章到底、单章讲解里同时跑几路 AI 请求。能并发的" +
-                                "（章与章、讲解单元、粗读块）按这个数来，只能串行的（一章内" +
-                                "粗读→讲解→总结、收尾全书总览）仍一步步来。调高更快，但更" +
-                                "容易撞服务商限流——偶发限流会自动退避重试（不算失败）；要是" +
-                                "整条渠道连撞限流或额度耗尽，会立刻停掉整批任务并提示换渠道，" +
-                                "不会一直空转。1 = 全部排队一个个跑。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(
-                            onClick = { vm.changeAiConcurrency(vm.aiConcurrency - 1) },
-                            enabled = vm.aiConcurrency > com.studyfriend.app.data.ai.AiConcurrency.MIN,
-                            modifier = Modifier.size(36.dp),
-                            contentPadding = PaddingValues(0.dp),
-                        ) { Text("−") }
-                        Text(
-                            "${vm.aiConcurrency} 路",
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        )
-                        OutlinedButton(
-                            onClick = { vm.changeAiConcurrency(vm.aiConcurrency + 1) },
-                            enabled = vm.aiConcurrency < com.studyfriend.app.data.ai.AiConcurrency.MAX,
-                            modifier = Modifier.size(36.dp),
-                            contentPadding = PaddingValues(0.dp),
-                        ) { Text("+") }
-                    }
-                }
-            }
-
-            // 讲解批大小（2026-12-12 请求合并批次化）：一次请求打包几个讲解单元
-            SectionCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("讲解批大小", style = MaterialTheme.typography.labelLarge)
-                        Text(
-                            "生成段落讲解时，一次 AI 请求打包几段一起写。调大能少发请求、" +
-                                "更不容易撞服务商限流，但一次要写的内容变长，靠后的段落可能" +
-                                "不如单独写时细致。1 = 一段一段写（最稳，请求最多）。" +
-                                "改完只影响之后新生成的讲解，已有讲解卡不变。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(
-                            onClick = { vm.changeNoteBatch(vm.noteBatch - 1) },
-                            enabled = vm.noteBatch > com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_MIN,
-                            modifier = Modifier.size(36.dp),
-                            contentPadding = PaddingValues(0.dp),
-                        ) { Text("−") }
-                        Text(
-                            if (vm.noteBatch <= 1) "逐段" else "${vm.noteBatch} 段/批",
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        )
-                        OutlinedButton(
-                            onClick = { vm.changeNoteBatch(vm.noteBatch + 1) },
-                            enabled = vm.noteBatch < com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_MAX,
-                            modifier = Modifier.size(36.dp),
-                            contentPadding = PaddingValues(0.dp),
-                        ) { Text("+") }
-                    }
-                }
-            }
+            // AI 最大并发 / 讲解批大小（2026-12-12）已迁至「AI」一级 tab 的「请求节奏」卡——
+            // 那两个旋钮调的是「请求发多快」，和流式日志是同一件事，放在一起调完就能看效果
 
             // 每日阅读目标（P1-⑤）：复习统计卡的进度环与热力图色阶都以此为基准
             SectionCard {

@@ -33,7 +33,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -47,6 +52,7 @@ import androidx.navigation.navArgument
 import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.importer.SharedImportPayload
 import com.studyfriend.app.ui.screens.AiLogScreen
+import com.studyfriend.app.ui.screens.AiLogViewModel
 import com.studyfriend.app.ui.screens.BookOverviewScreen
 import com.studyfriend.app.ui.screens.ChapterAssetsScreen
 import com.studyfriend.app.ui.screens.ChapterListScreen
@@ -72,7 +78,8 @@ object Routes {
     const val MODELS = "models"
     const val IMPORT = "import"
     const val TOC = "toc"
-    // AI 运行日志（设置页入口的二级页）：实时看每次 AI 调用的流式输出与速度
+    // AI 运行日志（一级 tab，2026-12-12 从设置页二级页升上来）：实时看每次 AI 调用的
+    // 思考、流式正文、首字速度，并就地调「请求节奏」（最大并发 / 讲解批大小）
     const val AILOG = "ailog"
     const val BOOK = "book/{bookId}"
     // highlight 为可选参数（P5 章节树）：节行点击带节标题，ReadScreen 滚动定位到该段
@@ -108,9 +115,42 @@ object Routes {
 
 private data class TabItem(val route: String, val label: String, val icon: ImageVector)
 
+/**
+ * 「AI」tab 图标（2026-12-12）：core 图标集里没有 AI/日志类图标，为这一个图标引整套
+ * material-icons-extended 不值得——手画一条脉搏波形，语义就是「AI 在运转」。
+ * 颜色由 Icon 统一 tint，这里给黑色占位。
+ */
+private val AiPulseIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "AiPulse",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(3f, 12.5f)
+            lineTo(7.5f, 12.5f)
+            lineTo(10f, 6.5f)
+            lineTo(14f, 18f)
+            lineTo(16.5f, 12.5f)
+            lineTo(21f, 12.5f)
+        }
+    }.build()
+}
+
+// 一级 tab（2026-12-12）：AI 运行日志从设置页二级页升为一级页——它是「随时瞄一眼」
+// 的看板，不该藏在设置里；宽屏进左侧 NavigationRail，窄屏进底部栏，同一份内容
 private val tabs = listOf(
     TabItem(Routes.SHELF, "书架", Icons.Filled.Home),
     TabItem(Routes.REVIEW, "复习", Icons.Filled.Refresh),
+    TabItem(Routes.AILOG, "AI", AiPulseIcon),
     TabItem(Routes.SETTINGS, "设置", Icons.Filled.Settings),
 )
 
@@ -264,7 +304,6 @@ fun AppNav(
                     vm = settingsVm,
                     updateVm = updateVm,
                     onOpenModels = { navController.navigate(Routes.MODELS) },
-                    onOpenAiLog = { navController.navigate(Routes.AILOG) },
                 )
             }
             composable(Routes.MODELS) {
@@ -272,7 +311,8 @@ fun AppNav(
                 ModelsScreen(vm = modelsVm, onBack = { navController.popBackStack() })
             }
             composable(Routes.AILOG) {
-                AiLogScreen(onBack = { navController.popBackStack() })
+                val aiLogVm: AiLogViewModel = viewModel()
+                AiLogScreen(vm = aiLogVm)
             }
             composable(Routes.IMPORT) {
                 ImportScreen(vm = importVm, onNext = { navController.navigate(Routes.TOC) })
