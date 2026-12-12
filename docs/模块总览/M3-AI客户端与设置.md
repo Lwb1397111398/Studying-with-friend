@@ -27,27 +27,31 @@
 | 思考强度（2026-11-28） | 模型页编辑弹层（温度行下） | 档案级四档 FilterChip：默认/低/中/高（`LlmProfile.reasoningEffort`，默认空=不发参数，旧档案 JSON 缺字段自动回默认）。非空时请求体带 `reasoning_effort`（OpenAI 兼容口径，中转站透传最广；不支持的端点一般忽略未知参数，报错把档案调回「默认」即可）。仅文本链路消费：粗读/粗读归并/段落讲解/章末总结/全书总览/随手问/换个讲法/AI 判卷/连通测试 9 处构造点经 `ResolvedLlm` 透传；视觉转写不传（纯提取任务+部分视觉模型拒收） |
 | 云同步（WebDAV，第 2 期） | 设置页（`SettingsScreen` 云同步卡 + 配置弹窗） | **运作流程**：用户填写服务器地址（内置「坚果云」快捷填充 `https://dav.jianguoyun.com/dav/`）、账号、应用密码与远端目录 `StudyFriend` → `SettingsRepository.saveWebDavConfig` 将密码交 `SecretStore` 加密后存 `webdav_password_enc`（`_enc` 后缀随 `BackupManager.SETTING_ENC_SUFFIX` 自动排除导出/恢复）；点击「测试连接」走 `SettingsViewModel.testWebDavConnection` 调用 `OkHttpWebDavClient.testConnection()`；点击「立即同步」先检查并按需保存改动再跑 `WebDavSyncEngine.sync()`，实时推送进度并写回 `webdav_last_sync_at`/`webdav_last_sync_summary`，失败同步记入 `DiagLog`。 |
 | AI 最大并发（2026-12-11） | **AI 日志页「请求节奏」卡**（2026-12-12 由设置页迁入；步进 1..10，默认 3） | 老板诉求「能并发的地方按最大并发来，只能串行的一个个来」。存 `ai_max_concurrency`（`SettingsRepository.aiMaxConcurrency`，坏值回退 3）。`data/ai/AiConcurrency.kt` = 共享许可池（`Semaphore`），全社会把**同一个实例**传给粗读/讲解/总结三个 Planner，章级并行 × 章内单元级并行合计在途请求恒 ≤ 设置值。可并发：章与章、讲解单元、粗读块；只能串行：章内粗读→讲解→总结、收尾全书总览。许可只包住单次请求（重试退避在许可外）。1 = 全串联（旧行为）。**全局 RPM 限流（旧 `AiRateLimiter` 每分钟 15 次）已于 2026-12-11 按老板要求整体删除**（文件与测试一并删除）：现在只有「同时在途」这一道自设闸，请求节奏交给服务商——撞 429 由各 Planner 的块级/单元级退避重试兜底（不计失败）。 |
-| **讲解批大小（2026-12-12 请求合并）** | **AI 日志页「请求节奏」卡**（2026-12-12 由设置页迁入；步进 1..8，默认 3，显示为「逐段 / N 段/批」） | 老板诉求「有些内容可以一起发过去，减少发送频率和次数，比如每段的分析」。存 `note_batch_size`（`SettingsRepository.aiNoteBatch`，坏值回退 3，**settings KV 表，无 Room 迁移**）。1 = 关闭批次化（逐单元，旧行为，一键回退）。只影响"怎么发"不影响产物规格，**不升 `NOTE_VERSION`**（否则全机已有讲解卡失效重烧钱）。输出预算 `AiBudgets.noteBatchTokens(批大小, 详略档)`：批 1 = 16000，批 8 深入 = 18000，钳在 [16000, 32768]；批内输入另设 60000 字符硬上限 `NOTE_BATCH_CHARS_MAX`。调用侧细节见 [M4b](M4b-讲解生成与讲解卡.md) 决策 15~20。 |
+| **三阶段合批与请求节奏（2026-12-12 升级）** | **AI 日志页「请求节奏」卡**（最大并发 1..10；粗读批 `ai_rough_batch` 1..6 默认 4；讲解批 `note_batch_size` 1..10 默认 5；总结批 `ai_summary_batch` 1..6 默认 4） | 全书/单章按设置批大小跨章或跨单元合批，减少按次计费 API 调用次数；**任意批设为 `1` 立即退回旧版逐章/逐单元路径**。`SettingsRepository` 写入 settings KV 表（无 Room 迁移）；输出上限与字数预算收口在 `AiBudgets`（`roughBatchTokens` / `noteBatchTokens` / `summaryBatchTokens`，单批输入上限分别为粗读 45K 字 / 讲解 80K 字 / 总结 120K 字），既有产物版本 `NOTE_VERSION` / `SUMMARY_VERSION` / `OverviewCodec.VERSION` 一概不升，绝不作废存量缓存。 |
+| **优雅暂停与抽干续跑（2026-12-12 新增）** | `data/ai/AiPauseController.kt` + **AI 日志页「AI 运行开关」卡**（三态：运行中可点暂停 / 抽干等待在途流式 / 已暂停点恢复） | 老板诉求「点暂停后把正在流式传输的写完落库就不再发新请求」。点击暂停后 `AiPauseController.requestPause()` 置 `paused=true`：① `AiConcurrency` 禁止任何新请求入池并即时抛出 `AiPausedException`（不计错误、**绝不触发 `AiChannelBreaker` 渠道熔断**）；② `AiClient` 重试/降档前查 `shouldAbortRetry`，退避等待 `plannerBackoff` 立即唤醒退出；③ **已在 `withSlot` 内流式接收的请求正常收尾落库**，`inFlightCount` 归零后状态切为「已暂停」；④ 暂停收尾自动登记 `ResumableAiTask`，点「恢复运行」原处续跑（已有成果走缓存跳过）。 |
 | 断流检测（2026-12-11） | AiClient.chat | SSE 收到 EOF 不再一律当成功：**一个 data 行都没收到就结束**（服务端 200 后立刻断，网关抖动/中间设备掐连接）→ 抛可重试的 `AiException`（旧实现会当成功返回空串，上层只能靠解析失败间接兜）；有内容但没发 `[DONE]` 的中转照旧按正常结束（进程内只记一次 DiagLog 警告防刷屏）。卡住不动仍由 `readTimeout`（默认 90s，视觉 180s）断开并重试。 |
 | 渠道熔断（2026-12-11） | `data/ai/AiChannelBreaker.kt`（挂在 `AiConcurrency` 上） | 老板诉求「限流/额度耗尽不会自动停反而一直重试；十并发一定要留着（快），但要能及时停，我好切渠道」。旧状：10 并发 × 每单元 3 次重试 = 同一面墙撞 30 次，各 lane 互不知情，谁都停不下来。现在：①**额度耗尽/欠费一次即熔断**（重试必回同一个 429）；②**限流需连续 5 次 429 且期间无任何成功**才熔断——部分请求照样成功时（服务商只是压并发）不误停。熔断范围 = 同一个 `AiConcurrency` 池（全书分析章级×单元级共用），任一 lane 判死即整批停发新请求；**退避等待可被熔断提前唤醒**（不傻等 30/60/120 秒），归并步骤熔断时直接进降级保留旧 gist。熔断是**运行级**：老板切渠道后重跑即新的一次运行，已生成内容走缓存零重烧。日志页插一条「已自动停止」提示条（红色卡片，写明原因+「请切换渠道后重试」），不再只剩一片「失败」 |
 | **中转站 AI 深度升级（第 3 期）** | AiClient / Models / AiLog | ① `AiClient` 兼容解析流式与非流式 `delta.reasoning_content` / `delta.reasoning`，推给 `ChatRequest.onThink` 折叠思考区并计入 `AiLogBus`；② 模型档案「思考强度」新增 `"none"`（「关闭」）档，`LlmProfile` 请求撞 HTTP 400 自动剥离 `reasoning_effort` / `stream_options` 后降级重发并保留原有 `jsonMode` 回落路径；③ 修复 `chatJsonFallback` 末尾误挂 `assistant` 消息导致部分端点 400 拒收，统一改在末尾追加 `user` 纠偏提示；④ `include_usage` 捕获 `promptTokens`/`completionTokens`/`totalTokens`，按 `LlmProfile` 单价计算人民币费用写入 `ai_usage_logs`，`AiLogScreen` 新增「Token 与费用账本」页签统计今日与累计花销；⑤ 新增 `ProfileRateLimiter.kt` 实现按 `LlmProfile` 独立可配 RPM 平滑限流（默认 0=不限）。 |
 
 ## 入口文件
 
-- `android/app/src/main/java/com/studyfriend/app/data/ai/`（`AiClient.kt`、`AiChannelBreaker.kt`、`ProfileRateLimiter.kt`、`AiLogBus.kt`、`AiConcurrency.kt`、`PromptLoader.kt`、`SecretCrypto.kt`、`SecretStore.kt`）
+- `android/app/src/main/java/com/studyfriend/app/data/ai/`（`AiClient.kt`、`AiChannelBreaker.kt`、`AiPauseController.kt`、`AiBudgets.kt`、`ProfileRateLimiter.kt`、`AiLogBus.kt`、`AiConcurrency.kt`、`PromptLoader.kt`、`SecretCrypto.kt`、`SecretStore.kt`）
 - `android/app/src/main/java/com/studyfriend/app/data/LlmProfiles.kt`、`android/app/src/main/java/com/studyfriend/app/data/SettingsRepository.kt`
 - `android/app/src/main/java/com/studyfriend/app/ui/screens/ModelsScreen.kt`、`ModelsViewModel.kt`、`AiLogScreen.kt`、`AiLogViewModel.kt`、`SettingsScreen.kt`、`SettingsViewModel.kt`
-- `android/app/src/test/java/com/studyfriend/app/data/ai/AiClientTest.kt`、`AiChannelBreakerTest.kt`、`AiConcurrencyTest.kt`、`ProfileRateLimiterTest.kt`、`AiLogBusTest.kt`、`SecretCryptoTest.kt`、`android/app/src/test/java/com/studyfriend/app/data/SettingsRepoTest.kt`、`android/app/src/test/java/com/studyfriend/app/ui/AiLogScreenTest.kt`
+- `android/app/src/test/java/com/studyfriend/app/data/ai/AiClientTest.kt`、`AiChannelBreakerTest.kt`、`AiConcurrencyTest.kt`、`AiPauseControllerTest.kt`、`ProfileRateLimiterTest.kt`、`AiLogBusTest.kt`、`SecretCryptoTest.kt`、`android/app/src/test/java/com/studyfriend/app/data/SettingsRepoTest.kt`、`android/app/src/test/java/com/studyfriend/app/ui/AiLogScreenTest.kt`
 
 ## 关键文件
 
 ```
 data/LlmProfiles.kt            （新）LlmProfile/LlmAssign/LlmRole/ResolvedLlm/LlmSettings 数据类
 data/SettingsRepository.kt     loadLlm/saveProfile/deleteProfile/saveAssign/resolveLlm/seedMainProfile（测试）
+                               + aiMaxConcurrency / aiRoughBatch / aiNoteBatch / aiSummaryBatch
                                + migrateLegacyLlmIfNeeded（迁移）+ loadWebDavConfig/saveWebDavConfig/decryptWebDavPasswordOrNull（第 2 期）
-data/ai/AiClient.kt            SSE 客户端 + listModels/normalizeModelsUrl（查找模型底层）+ 断流检测（2026-12-11）
+data/ai/AiClient.kt            SSE 客户端 + listModels/normalizeModelsUrl + 断流检测 + shouldAbortRetry 暂停急停钩子
+data/ai/AiPauseController.kt   （新，2026-12-12）全局优雅暂停：paused/inFlightCount/resumableTask 状态机 + AiPausedException
+data/ai/AiBudgets.kt           （2026-12-12 扩展）粗读/讲解/总结三阶段合批上限与 token 预算函数
 data/ai/AiLogBus.kt            （新）AI 运行日志中枢：begin/streaming/delta/finish/cancel + snapshots StateFlow
-data/ai/AiConcurrency.kt       全局 AI 并发闸（2026-12-11）：共享 Semaphore 许可池，1..10，默认 3
+data/ai/AiConcurrency.kt       全局 AI 并发闸：共享 Semaphore 许可池（1..10）+ enterInFlight/exitInFlight + pause 协同
                                （AiRateLimiter.kt 已于 2026-12-11 删除：全局 RPM 限流按老板要求移除，
                                  请求节奏交给服务商 429 + 各 Planner 退避重试）
 data/ai/SecretCrypto.kt        AES/GCM 协议（纯 JVM object，含 SecretCryptoException.permanent 永久失效标记）
@@ -59,10 +63,8 @@ ui/screens/SettingsViewModel.kt refreshSummary + WebDAV 配置/同步 + 流式 Z
                                （2026-12-12 交出 aiConcurrency / noteBatch 两个旋钮，由 AiLogViewModel 持有）
 ui/screens/SettingsScreen.kt    设置页主列表 + SecretResetNoticeBanner + WebDAV 卡片 + ZIP 备份/恢复开关卡片
                                （2026-12-12 拆掉「AI 运行日志入口卡」「AI 最大并发卡」「讲解批大小卡」）
-ui/screens/AiLogViewModel.kt   （新，2026-12-12）AI 页专属轻量 VM：只持最大并发/讲解批大小 + reload()；
-                               刻意不复用 SettingsViewModel（后者 init 顺带读 WebDAV/TTS 模型，与看日志无关）
-ui/screens/AiLogScreen.kt      一级 tab「AI」：页头（进行中计数+清空）+ 请求节奏卡 + 账本卡 + 日志卡片流；
-                               卡片三态与思考小栏见上方决策表（2026-12-12 美化轮）
+ui/screens/AiLogViewModel.kt   AI 页专属轻量 VM：持有最大并发 + 粗读批/讲解批/总结批四个步进状态与 pauseController 控制接口
+ui/screens/AiLogScreen.kt      一级 tab「AI」：页头 + 优雅暂停三态卡（运行中/在途抽干/已暂停一键恢复）+ 四项请求节奏步进卡 + 账本卡 + 日志卡片流
 data/study/NotePlanner.kt      resolveLlm(NOTE)（讲解档案；落库记实际模型供缓存判定）
 data/study/RoughReadPlanner.kt 逐块批注 resolveLlm(NOTE)；章级归并 resolveLlm(MAIN)
 data/study/SummaryPlanner.kt   resolveLlm(MAIN)（落库 ChapterAssetEntity.model）
@@ -107,6 +109,4 @@ test/.../AiClientTest.kt       14 用例（listModels 解析/裸数组容错/脏
 
 ## 最后更新
 
-2026-12-12 · AI 日志页升为一级 tab：`Routes.AILOG` 加入 `tabs`（书架 / 复习 / **AI** / 设置，宽屏进左栏、窄屏进底栏，图标为手画脉搏矢量 `AiPulseIcon`——core 图标集没有 AI 类图标，不值得为此引整套 extended）；`AiLogScreen` 去返回箭头、改内容内标题，新增「请求节奏」卡（最大并发 + 讲解批大小，由新 `AiLogViewModel` 持有，`SettingsViewModel` 相应交出两个旋钮）；卡片美化轮——思考进独立小栏、**出正文自动收起为一行可点开回看**、正文升 `bodyMedium` 六行截断 + 流式呼吸光标、进行中卡片左缘色条；新增 `AiLogScreenTest` 6 例（思考中可见 / 出正文自动收起 / 点开回看 / 提示条文案 / 计时与体量口径）。
-
-2026-12-11 · 第 4 期跨机密钥失效自愈与流式 ZIP 备份界面：`SecretCryptoException` 增加 `permanent` 区分永久失效与暂态抖动，解密不再顺手新建密钥文件（`SoftwareKeyFileStore.getOrCreateKey` 保留损坏自愈），`SettingsRepository.auditUnreadableSecrets()` 在启动后自动清理失效 `_enc` 条目并在 `SettingsScreen`/`ModelsScreen` 展示重填引导横幅；`SettingsViewModel`/`SettingsScreen` 接入流式 ZIP 备份选项（含插图/复习日志开关）与 IO 后台调度，`SettingsRepoTest`（17 例）、`SecretCryptoTest`（7 例）、`ResilientSecretStoreTest`（5 例）通过。
+2026-12-12 · 新增优雅暂停与三阶段节奏控制：`AiPauseController`、`AiConcurrency` 在途计数/急停、`AiClient.shouldAbortRetry` 实现「点暂停后立即停发新请求并等在途流式落库、不触发渠道熔断、一键续跑」；`AiLogScreen` 上线三态暂停控制卡及最大并发（1..10）、粗读批（1..6 默认 4）、讲解批（1..10 默认 5）、总结批（1..6 默认 4）四项步进旋钮；`AiBudgets` 与 `SettingsRepository` 同步扩展，旧版本配置设为 1 即完整退回单条路径。

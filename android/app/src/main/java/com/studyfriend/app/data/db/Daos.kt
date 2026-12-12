@@ -83,6 +83,18 @@ interface BookDao {
     suspend fun saveOverviewJson(id: Long, json: String, now: Long)
 }
 
+/** 书架分析状态只读投影：每本 READY 书的 level=1 章节的粗读/总结/有效正文字数 */
+data class BookChapterAnalysisRow(
+    val bookId: Long,
+    val chapterId: Long,
+    val idx: Int,
+    val title: String,
+    val hasGist: Boolean,
+    val assetPromptVersion: String?,
+    val assetSummaryPresent: Boolean,
+    val chars: Int,
+)
+
 /** 目录行投影：章节信息 + 是否已有章末资产（promptVersion/summaryPresent 供 M6 总览入口门控） */
 data class ChapterWithAsset(
     val id: Long,
@@ -130,6 +142,22 @@ interface ChapterDao {
         WHERE c.bookId = :bookId AND c.level = 1 ORDER BY c.idx""",
     )
     fun byBookFlow(bookId: Long): Flow<List<ChapterWithAsset>>
+
+    /** 书架分析完成度实时投影：按 level=1 章节统计是否有粗读 gist、当前总结资产及正文字符数 */
+    @Query(
+        """SELECT c.bookId AS bookId, c.id AS chapterId, c.idx AS idx, c.title AS title,
+               (c.gist IS NOT NULL AND c.gist != '') AS hasGist,
+               a.promptVersion AS assetPromptVersion,
+               (a.summaryMd IS NOT NULL AND a.summaryMd != '') AS assetSummaryPresent,
+               COALESCE(SUM(CASE WHEN p.role NOT IN ('TOC', 'FOOTNOTE', 'FIGURE') THEN LENGTH(p.text) ELSE 0 END), 0) AS chars
+        FROM chapters c
+        LEFT JOIN chapter_assets a ON a.chapterId = c.id
+        LEFT JOIN paragraphs p ON p.chapterId = c.id
+        WHERE c.level = 1
+        GROUP BY c.id
+        ORDER BY c.bookId, c.idx""",
+    )
+    fun allLevel1AnalysisRowsFlow(): Flow<List<BookChapterAnalysisRow>>
 
     @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY idx")
     suspend fun byBook(bookId: Long): List<ChapterEntity>

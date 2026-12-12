@@ -2,7 +2,9 @@ package com.studyfriend.app.data.study
 
 import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.ai.AiPauseController
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +31,8 @@ class OverviewRunner(
     private val chatTextFn: ChatTextFn,
     scope: CoroutineScope,
     gate: AiGate = AiGate(),
-) : AiTaskRunner<OverviewRunState>(gate, scope) {
+    pauseController: AiPauseController? = null,
+) : AiTaskRunner<OverviewRunState>(gate, scope, pauseController) {
     /** 生产便捷构造：默认注入 AiClient 流式实现（测试传假 ChatTextFn） */
     constructor(
         db: StudyDatabase,
@@ -37,7 +40,8 @@ class OverviewRunner(
         settings: SettingsRepository,
         scope: CoroutineScope,
         gate: AiGate = AiGate(),
-    ) : this(db, context, settings, AiClientChatTextFn, scope, gate)
+        pauseController: AiPauseController? = null,
+    ) : this(db, context, settings, AiClientChatTextFn, scope, gate, pauseController)
 
     override val gateLabel = "总览"
 
@@ -50,9 +54,14 @@ class OverviewRunner(
     override fun queuedState(id: Long): OverviewRunState = OverviewRunState.Queued(id)
     override fun failureState(id: Long, message: String, keyIssue: Boolean) =
         OverviewRunState.Failed(id, message, keyIssue)
+    override fun pausedState(id: Long, message: String) = OverviewRunState.Idle
+    override fun onTaskPaused(id: Long, message: String) {
+        pauseController?.registerResumable("全书总览") { start(id) }
+    }
 
     fun start(bookId: Long) = launchTask(bookId, "总览生成失败") {
-        val planner = OverviewPlanner(db, context, settings, chatTextFn)
+        val aiGate = AiConcurrency(settings.aiMaxConcurrency(), pause = pauseController)
+        val planner = OverviewPlanner(db, context, settings, chatTextFn, aiGate)
         planner.run(bookId) { partial ->
             setState(OverviewRunState.Streaming(bookId, partial))
         }

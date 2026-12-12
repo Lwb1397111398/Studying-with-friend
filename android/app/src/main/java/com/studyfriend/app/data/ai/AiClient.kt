@@ -100,6 +100,8 @@ data class ChatRequest(
     val rpmLimit: Int = 0,
     val inputPricePerMillion: Double = 0.0,
     val outputPricePerMillion: Double = 0.0,
+    /** 内部重试前检查（如用户已点击优雅暂停）：返回 true 时抛 [AiPausedException]，不再发纠正重打 */
+    val shouldAbortRetry: (() -> Boolean)? = null,
 )
 
 /**
@@ -409,8 +411,10 @@ object AiClient {
                 val parsed = parseJson(first, deserializer)
                 val err = parsed?.let { validate?.invoke(it) }
                 if (parsed != null && err == null) return parsed
+                if (req.shouldAbortRetry?.invoke() == true) throw AiPausedException()
                 return chatJsonFallback(req, deserializer, onDelta, validate, seed = first, corrective = err)
             }
+            if (req.shouldAbortRetry?.invoke() == true) throw AiPausedException()
             return chatJsonFallback(req, deserializer, onDelta, validate, seed = null, corrective = null)
         }
         return chatJsonFallback(req, deserializer, onDelta, validate, seed = null, corrective = null)
@@ -452,8 +456,10 @@ object AiClient {
         val parsed = parseJson(first, deserializer)
         val err = parsed?.let { validate?.invoke(it) }
         if (parsed != null && err == null) return parsed
+        if (req.shouldAbortRetry?.invoke() == true) throw AiPausedException()
         // 立刻重打常撞限流窗口；稍等片刻再要 JSON（推理模型输出长，也给网关喘息）
         delay(1_500)
+        if (req.shouldAbortRetry?.invoke() == true) throw AiPausedException()
         // 正文为空 = 思考吃满了输出预算（finish=length）：原样重打只会再收到一次空串，
         // 必须翻倍预算并换提示（"不是合法 JSON"对空正文场景语义不准）。
         // maxTokens=null 的请求无从翻倍、沿用服务端默认预算（当前所有 chatJson 调用方都显式传值）
@@ -493,9 +499,6 @@ object AiClient {
         req.reasoningEffort?.trim()?.takeIf { it.isNotEmpty() }?.let {
             // 思考强度（OpenAI 兼容口径）：空白值不发，保持与服务商默认完全一致的旧行为
             put("reasoning_effort", it)
-        }
-        if (req.includeUsage) {
-            put("stream_options", buildJsonObject { put("include_usage", true) })
         }
         if (req.includeUsage) {
             put("stream_options", buildJsonObject { put("include_usage", true) })

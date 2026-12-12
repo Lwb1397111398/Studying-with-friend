@@ -34,17 +34,27 @@ class AiLogViewModel(app: Application) : AndroidViewModel(app) {
     var noteBatch by mutableStateOf(AiBudgets.NOTE_BATCH_DEFAULT)
         private set
 
+    /** 全书分析时一次粗读合批几章，1 = 逐章（旧行为） */
+    var roughBatch by mutableStateOf(AiBudgets.ROUGH_BATCH_DEFAULT)
+        private set
+
+    /** 全书分析时一次总结合批几章，1 = 逐章（旧行为） */
+    var summaryBatch by mutableStateOf(AiBudgets.SUMMARY_BATCH_DEFAULT)
+        private set
+
     init {
         reload()
     }
 
     /**
-     * 重新从库里读两个旋钮。每次进入「AI」页都调一次：备份恢复会整套换掉设置，
+     * 重新从库里读请求节奏旋钮。每次进入「AI」页都调一次：备份恢复会整套换掉设置，
      * 而这个 VM 可能还活着（一级 tab 的 entry 会被保存），不刷新就会显示旧数字。
      */
     fun reload() {
         viewModelScope.launch { aiConcurrency = repo.aiMaxConcurrency() }
+        viewModelScope.launch { roughBatch = repo.aiRoughBatch() }
         viewModelScope.launch { noteBatch = repo.aiNoteBatch() }
+        viewModelScope.launch { summaryBatch = repo.aiSummaryBatch() }
     }
 
     fun changeAiConcurrency(n: Int) {
@@ -62,6 +72,21 @@ class AiLogViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun changeRoughBatch(n: Int) {
+        val clamped = n.coerceIn(AiBudgets.ROUGH_BATCH_MIN, AiBudgets.ROUGH_BATCH_MAX)
+        if (clamped == roughBatch) return
+        roughBatch = clamped
+        viewModelScope.launch {
+            try {
+                repo.saveAiRoughBatch(clamped)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 同上
+            }
+        }
+    }
+
     fun changeNoteBatch(n: Int) {
         val clamped = n.coerceIn(AiBudgets.NOTE_BATCH_MIN, AiBudgets.NOTE_BATCH_MAX)
         if (clamped == noteBatch) return
@@ -69,6 +94,21 @@ class AiLogViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 repo.saveAiNoteBatch(clamped)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 同上
+            }
+        }
+    }
+
+    fun changeSummaryBatch(n: Int) {
+        val clamped = n.coerceIn(AiBudgets.SUMMARY_BATCH_MIN, AiBudgets.SUMMARY_BATCH_MAX)
+        if (clamped == summaryBatch) return
+        summaryBatch = clamped
+        viewModelScope.launch {
+            try {
+                repo.saveAiSummaryBatch(clamped)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

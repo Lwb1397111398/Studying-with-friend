@@ -29,18 +29,22 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -63,10 +67,13 @@ import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiLogBus
 import com.studyfriend.app.data.ai.AiLogSession
 import com.studyfriend.app.data.ai.AiLogState
+import com.studyfriend.app.data.ai.ResumableAiTask
 import com.studyfriend.app.data.db.AiUsageSummaryRow
 import com.studyfriend.app.ui.components.SectionCard
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * AI 运行日志页（2026-11-28 立项，2026-12-12 升为一级页）。
@@ -104,8 +111,22 @@ fun AiLogScreen(vm: AiLogViewModel) {
     val running = sessions.count {
         it.state == AiLogState.QUEUED || it.state == AiLogState.STREAMING
     }
+    val isPaused by produceState(false, app) {
+        app?.aiPauseController?.paused?.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val inFlightCount by produceState(0, app) {
+        app?.aiPauseController?.inFlightCount?.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val resumable by produceState<ResumableAiTask?>(null, app) {
+        app?.aiPauseController?.resumableTask?.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val gateLabel by produceState<String?>(null, app) {
+        app?.aiGate?.label?.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val hasActiveWork = running > 0 || inFlightCount > 0 || gateLabel != null
+    val showPauseControl = hasActiveWork || isPaused || resumable != null
 
-    // 每次进页重读「请求节奏」两个旋钮（备份恢复可能整套换掉了设置，VM 却还活着）
+    // 每次进页重读「请求节奏」旋钮（备份恢复可能整套换掉了设置，VM 却还活着）
     LaunchedEffect(Unit) { vm.reload() }
 
     Box(Modifier.fillMaxSize()) {
@@ -119,6 +140,29 @@ fun AiLogScreen(vm: AiLogViewModel) {
         ) {
             item(key = "head") {
                 AiLogHeader(running = running, onClear = { AiLogBus.clear() })
+            }
+            if (showPauseControl) {
+                item(key = "pause-control") {
+                    AiPauseControlCard(
+                        hasActiveWork = hasActiveWork,
+                        isPaused = isPaused,
+                        inFlightCount = maxOf(inFlightCount, running),
+                        gateLabel = gateLabel,
+                        resumableLabel = resumable?.label,
+                        onPause = { app?.aiPauseController?.requestPause() },
+                        onForceStop = {
+                            app?.bookAnalysisRunner?.stopIfActive()
+                            app?.chapterAnalysisRunner?.stopIfActive()
+                            app?.roughReadRunner?.stopIfActive()
+                            app?.noteRunner?.stopIfActive()
+                            app?.summaryRunner?.stopIfActive()
+                            app?.overviewRunner?.stopIfActive()
+                            app?.aiPauseController?.clearPause(clearResumable = true)
+                        },
+                        onResume = { resumable?.resume?.invoke() },
+                        onDismiss = { app?.aiPauseController?.clearPause(clearResumable = true) },
+                    )
+                }
             }
             item(key = "pacing") { RequestPacingCard(vm) }
 
@@ -177,13 +221,115 @@ private fun AiLogHeader(running: Int, onClear: () -> Unit) {
 }
 
 /**
- * 请求节奏（2026-12-12 从设置页迁入）：两个旋钮都是「一次发多快」，放在日志上方，
- * 调完能立刻从下面的流式卡片看出变化。
+ * 优雅暂停控制条：点击「暂停新请求」后立刻停发任何新批次/新阶段/补跑/重试，
+ * 等待当前正在流式传输的请求全部收尾保存后再进入「已暂停」态，随时可一键继续。
+ */
+@Composable
+internal fun AiPauseControlCard(
+    hasActiveWork: Boolean,
+    isPaused: Boolean,
+    inFlightCount: Int,
+    gateLabel: String?,
+    resumableLabel: String?,
+    onPause: () -> Unit,
+    onForceStop: () -> Unit,
+    onResume: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val containerColor = when {
+        isPaused && hasActiveWork -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+        isPaused -> MaterialTheme.colorScheme.surfaceContainerHigh
+        else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                when {
+                    !isPaused && hasActiveWork -> {
+                        val taskName = gateLabel ?: "AI 请求"
+                        Text(
+                            "$taskName 运行中 · 当前 $inFlightCount 路在途",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            "点击暂停后，正在流式传输的请求会继续接收并保存，但不再发起新调用",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    isPaused && hasActiveWork -> {
+                        Text(
+                            "正在暂停 · 等待当前 $inFlightCount 路流式输出收尾并保存…",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        Text(
+                            "已阻止新请求与自动补跑，在途输出写完后自动停稳",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    else -> {
+                        Text(
+                            "已暂停 · 在途内容已全部保存",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            if (resumableLabel != null) "随时可从断点继续：$resumableLabel" else "新任务可随时启动",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            when {
+                !isPaused && hasActiveWork -> {
+                    FilledTonalButton(
+                        onClick = onPause,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    ) {
+                        Text("暂停新请求")
+                    }
+                }
+                isPaused && hasActiveWork -> {
+                    TextButton(onClick = onForceStop) {
+                        Text("立即强停", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                else -> {
+                    if (resumableLabel != null) {
+                        FilledTonalButton(onClick = onResume) {
+                            Text("继续$resumableLabel")
+                        }
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 请求节奏（2026-12-12 从设置页迁入 + 四阶段跨章合批升级）：调完立刻能在下面日志看出变化。
  */
 @Composable
 private fun RequestPacingCard(vm: AiLogViewModel) {
     SectionCard {
-        Text("请求节奏", style = MaterialTheme.typography.labelLarge)
+        Text("请求节奏与合批策略", style = MaterialTheme.typography.labelLarge)
         StepperRow(
             label = "最大并发",
             hint = "全书分析、一章到底、讲解里同时跑几路",
@@ -194,17 +340,34 @@ private fun RequestPacingCard(vm: AiLogViewModel) {
             onInc = { vm.changeAiConcurrency(vm.aiConcurrency + 1) },
         )
         StepperRow(
+            label = "粗读合批",
+            hint = "全书分析时一次粗读几章（单批上限 180 段）",
+            valueText = if (vm.roughBatch <= 1) "逐章" else "${vm.roughBatch} 章/批",
+            canDec = vm.roughBatch > AiBudgets.ROUGH_BATCH_MIN,
+            canInc = vm.roughBatch < AiBudgets.ROUGH_BATCH_MAX,
+            onDec = { vm.changeRoughBatch(vm.roughBatch - 1) },
+            onInc = { vm.changeRoughBatch(vm.roughBatch + 1) },
+        )
+        StepperRow(
             label = "讲解批大小",
-            hint = "一次请求打包几段一起写（1 = 一段一段写）",
+            hint = "一次打包几段讲解（全书分析自动跨章拼批）",
             valueText = if (vm.noteBatch <= 1) "逐段" else "${vm.noteBatch} 段/批",
             canDec = vm.noteBatch > AiBudgets.NOTE_BATCH_MIN,
             canInc = vm.noteBatch < AiBudgets.NOTE_BATCH_MAX,
             onDec = { vm.changeNoteBatch(vm.noteBatch - 1) },
             onInc = { vm.changeNoteBatch(vm.noteBatch + 1) },
         )
+        StepperRow(
+            label = "总结合批",
+            hint = "全书分析时几章合写一次总结（≤10 万字，不爆上下文）",
+            valueText = if (vm.summaryBatch <= 1) "逐章" else "${vm.summaryBatch} 章/批",
+            canDec = vm.summaryBatch > AiBudgets.SUMMARY_BATCH_MIN,
+            canInc = vm.summaryBatch < AiBudgets.SUMMARY_BATCH_MAX,
+            onDec = { vm.changeSummaryBatch(vm.summaryBatch - 1) },
+            onInc = { vm.changeSummaryBatch(vm.summaryBatch + 1) },
+        )
         Text(
-            "调高更快，但更容易撞服务商限流——偶发限流会自动退避重试（不算失败）；" +
-                "整条渠道连撞限流或额度耗尽会立刻停掉整批并在这里提示。改动只影响之后新发的请求。",
+            "按次计费下合批可大幅减少调用次数且保持同等深度；若某模型容易截断，可将对应项调小（调到 1 即退回逐段/逐章旧模式）。改动影响之后新发的请求。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

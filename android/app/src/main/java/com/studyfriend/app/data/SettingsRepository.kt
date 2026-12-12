@@ -326,6 +326,28 @@ class SettingsRepository(
         db.settingDao().upsert(SettingEntity(KEY_NOTE_BATCH, n.toString()))
     }
 
+    // ---- 粗读 / 总结跨章合批（全书分析用，1 = 逐章旧行为） ----
+
+    suspend fun aiRoughBatch(): Int =
+        db.settingDao().get(KEY_ROUGH_BATCH)?.value?.toIntOrNull()
+            ?.takeIf { it in AiBudgets.ROUGH_BATCH_MIN..AiBudgets.ROUGH_BATCH_MAX }
+            ?: AiBudgets.ROUGH_BATCH_DEFAULT
+
+    suspend fun saveAiRoughBatch(n: Int) {
+        if (n !in AiBudgets.ROUGH_BATCH_MIN..AiBudgets.ROUGH_BATCH_MAX) return
+        db.settingDao().upsert(SettingEntity(KEY_ROUGH_BATCH, n.toString()))
+    }
+
+    suspend fun aiSummaryBatch(): Int =
+        db.settingDao().get(KEY_SUMMARY_BATCH)?.value?.toIntOrNull()
+            ?.takeIf { it in AiBudgets.SUMMARY_BATCH_MIN..AiBudgets.SUMMARY_BATCH_MAX }
+            ?: AiBudgets.SUMMARY_BATCH_DEFAULT
+
+    suspend fun saveAiSummaryBatch(n: Int) {
+        if (n !in AiBudgets.SUMMARY_BATCH_MIN..AiBudgets.SUMMARY_BATCH_MAX) return
+        db.settingDao().upsert(SettingEntity(KEY_SUMMARY_BATCH, n.toString()))
+    }
+
     // ---- 阅读字号/行距（功能补齐轮）：无级字号 14..30sp（旧四档 16/18/20/22 天然兼容），
     // ---- 行距 1.4..2.2 倍；坏值回退默认。即调即预览、关弹层存库 ----
 
@@ -723,8 +745,11 @@ class SettingsRepository(
         const val KEY_VISION_ENABLED = "vision_enabled"
         // AI 最大并发（2026-12-11）：可并发批量任务的在途请求上限（1..10，默认 3）
         const val KEY_AI_CONCURRENCY = "ai_max_concurrency"
-        // 讲解批大小（2026-12-12 请求合并批次化）：一次请求打包几个讲解单元（1..8，默认 3；1=旧行为）
+        // 讲解批大小（2026-12-12 请求合并批次化）：一次请求打包几个讲解单元（1..10，默认 5；1=旧行为）
         const val KEY_NOTE_BATCH = "note_batch_size"
+        // 粗读/总结合批章数（1=逐章旧行为）
+        const val KEY_ROUGH_BATCH = "rough_batch_size"
+        const val KEY_SUMMARY_BATCH = "summary_batch_size"
         const val KEY_VISION_MODEL = "vision_model"
         const val KEY_VISION_BASE = "vision_base"
         const val KEY_VISION_KEY_ENC = "vision_key_enc"

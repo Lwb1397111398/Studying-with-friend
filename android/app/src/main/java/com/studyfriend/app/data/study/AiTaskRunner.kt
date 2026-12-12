@@ -2,6 +2,8 @@ package com.studyfriend.app.data.study
 
 import com.studyfriend.app.data.DiagLog
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.ai.AiPauseController
+import com.studyfriend.app.data.ai.AiPausedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -25,6 +27,7 @@ import kotlin.coroutines.coroutineContext
 abstract class AiTaskRunner<S : Any>(
     private val gate: AiGate,
     private val scope: CoroutineScope,
+    protected val pauseController: AiPauseController? = null,
 ) {
 
     /** gate 占用标签：讲解/粗读/总结/总览 */
@@ -42,8 +45,14 @@ abstract class AiTaskRunner<S : Any>(
 
     protected abstract fun failureState(id: Long, message: String, keyIssue: Boolean): S
 
+    /** 优雅暂停终态（null = 回退到 idleState） */
+    protected open fun pausedState(id: Long, message: String): S? = null
+
     /** 任务被当前轮次取消（非新任务替换）时的收口钩子 */
     protected open fun onTaskCancelled(id: Long) = Unit
+
+    /** 任务被优雅暂停（非取消/报错）时的收口钩子 */
+    protected open fun onTaskPaused(id: Long, message: String) = Unit
 
     /** 任务异常或排队超时失败（非新任务替换）时的收口钩子 */
     protected open fun onTaskFailed(id: Long, message: String) = Unit
@@ -73,6 +82,8 @@ abstract class AiTaskRunner<S : Any>(
                 if (coroutineContext[Job] === job) onTaskFailed(id, WAIT_TIMEOUT_MESSAGE)
                 return@launch
             }
+            // 在拿到 gate 之后才解除暂停态：确保旧任务若仍在收尾，不会被提前清掉暂停标记
+            pauseController?.clearPause(clearResumable = true)
             try {
                 setState(body())
             } catch (e: CancellationException) {
@@ -83,6 +94,13 @@ abstract class AiTaskRunner<S : Any>(
                     onTaskCancelled(id)
                 }
                 throw e
+            } catch (e: AiPausedException) {
+                val msg = e.message ?: AiPausedException.PAUSED_MESSAGE
+                DiagLog.i("AiTask", "$gateLabel#$id 优雅暂停：$msg")
+                if (coroutineContext[Job] === job) {
+                    setState(pausedState(id, msg) ?: idleState())
+                    onTaskPaused(id, msg)
+                }
             } catch (e: Exception) {
                 // 只在本 job 仍是现任时覆盖状态：stop/start 替换后旧 job 的迟到异常不得刷掉新状态
                 val msg = e.message ?: fallbackError
@@ -102,6 +120,11 @@ abstract class AiTaskRunner<S : Any>(
         DiagLog.i("AiTask", "$gateLabel 用户主动停止")
         job?.cancel()
         setState(idleState())
+    }
+
+    /** 仅当当前任务确在运行/排队时停止（AI 页全局强停用，避免误清已完成状态） */
+    fun stopIfActive() {
+        if (job?.isActive == true) stop()
     }
 
     companion object {

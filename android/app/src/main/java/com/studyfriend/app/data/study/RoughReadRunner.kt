@@ -2,7 +2,9 @@ package com.studyfriend.app.data.study
 
 import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.ai.AiPauseController
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +61,8 @@ class RoughReadRunner(
     private val chatJsonFn: ChatJsonFn,
     scope: CoroutineScope,
     gate: AiGate = AiGate(),
-) : AiTaskRunner<RoughRunState>(gate, scope) {
+    pauseController: AiPauseController? = null,
+) : AiTaskRunner<RoughRunState>(gate, scope, pauseController) {
     constructor(
         db: StudyDatabase,
         context: Context,
@@ -77,27 +80,45 @@ class RoughReadRunner(
     override fun queuedState(id: Long): RoughRunState = RoughRunState.Queued(id)
     override fun failureState(id: Long, message: String, keyIssue: Boolean) =
         RoughRunState.Failed(id, message, keyIssue)
+    override fun pausedState(id: Long, message: String) = RoughRunState.Interrupted(id, message)
+    override fun onTaskPaused(id: Long, message: String) {
+        pauseController?.registerResumable("粗读") { start(id) }
+    }
 
     /**
      * 启动（或替换）一章的粗读。force=true 重标注全部块（忽略断点与既有标注）。
      */
-    fun start(chapterId: Long, force: Boolean = false) = launchTask(chapterId, "粗读启动失败") {
+    fun start(chapterId: Long, force: Boolean = false): Unit = launchTask(chapterId, "粗读启动失败") {
         setState(RoughRunState.Running(chapterId, 0, 0))
-        val outcome = RoughReadPlanner(db, context, settings, chatJsonFn)
+        val gate = AiConcurrency(settings.aiMaxConcurrency(), pause = pauseController)
+        val outcome = RoughReadPlanner(db, context, settings, chatJsonFn, gate)
             .run(chapterId, force = force) { done, total, skipped ->
                 setState(RoughRunState.Running(chapterId, done, total, skipped))
             }
+        if (outcome.paused) {
+            pauseController?.registerResumable("粗读") { start(chapterId, force) }
+        }
         finishState(chapterId, outcome)
     }
 
     /** 段落已全部标注但 gist 为空（上次归并前中断）：只补跑归并，不发块请求 */
-    fun mergeOnly(chapterId: Long) = launchTask(chapterId, "归并失败") {
+    fun mergeOnly(chapterId: Long): Unit = launchTask(chapterId, "归并失败") {
         setState(RoughRunState.Running(chapterId, 0, 0))
-        val outcome = RoughReadPlanner(db, context, settings, chatJsonFn).runMergeOnly(chapterId)
+        val gate = AiConcurrency(settings.aiMaxConcurrency(), pause = pauseController)
+        val outcome = RoughReadPlanner(db, context, settings, chatJsonFn, gate).runMergeOnly(chapterId)
+        if (outcome.paused) {
+            pauseController?.registerResumable("粗读归并") { mergeOnly(chapterId) }
+        }
         finishState(chapterId, outcome)
     }
 
     private fun finishState(chapterId: Long, outcome: RoughReadOutcome): RoughRunState {
+        if (outcome.paused) {
+            return RoughRunState.Interrupted(
+                chapterId,
+                "已暂停（已完成 ${outcome.doneBlocks}/${outcome.totalBlocks} 块，已完成部分已保存，随时可继续）",
+            )
+        }
         val at = outcome.interruptedAtBlock
         if (at != null) {
             return RoughRunState.Interrupted(

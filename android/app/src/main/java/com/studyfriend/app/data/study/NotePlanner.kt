@@ -4,10 +4,11 @@ import android.content.Context
 import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiBudgets
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiException
 import com.studyfriend.app.data.ai.AiMessage
-import com.studyfriend.app.data.ai.AiBudgets
+import com.studyfriend.app.data.ai.AiPausedException
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.PromptLoader
 import com.studyfriend.app.data.db.ChapterEntity
@@ -22,11 +23,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
@@ -38,6 +42,7 @@ class NoteOutcome(
     val generated: Int,
     val interruptedAtUnit: Int? = null,
     val interruptedReason: String? = null,
+    val paused: Boolean = false,
 )
 
 /**
@@ -73,51 +78,119 @@ class NotePlanner(
     ): NoteOutcome = withContext(Dispatchers.IO) {
         val chapter = db.chapterDao().byIdOnce(chapterId)
             ?: throw PlannerException("章节不存在")
-        val paragraphs = db.paragraphDao().byChapter(chapterId)
         // 讲解角色档案（2026-11-15 多模型轮）：未指派跟随主力档案；null = 档案没 Key / 没档案
         val llm = settings.resolveLlm(LlmRole.NOTE)
             ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
-        // 并发闸：全书分析由外层传入共享池，单章路径按设置现建（默认 3，1 = 全串联）
         val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
-        // 讲解详略三档（总计划 §1 目标 7）：标准档即 prompt 原文，简略/深入在 system 末尾追加指令
         val detail = settings.detailLevel()
-        // 批D学情：该章读者批注进讲解输入（按单元成员段匹配）；有批注才升学情版本——
-        // 无批注书版本号不变，已有讲解零重讲
         val bookSubject = db.studyLoopDao().bookSubject(chapter.bookId) ?: DbValues.SUBJECT_LAW
-        val memos = db.paraMemoDao().byChapterOnce(chapterId)
-        // 档位、模型、学科与单单元批注各自参与缓存判定，避免单条批注雪崩整章缓存
-        val noteModelActual = llm.model
-        val systemPrompt = PromptLoader.load(context, PROMPT_NOTE, bookSubject) + detailSuffix(detail)
-        // 批次化：多个单元一次发时，在学科化人格原文之后追加批包装说明（输入改 units[]、
-        // 输出用 <单元 id> 包裹）。批大小 1 时完全不加载，走批次化之前一模一样的单单元 prompt
         val batchSize = settings.aiNoteBatch()
             .coerceIn(AiBudgets.NOTE_BATCH_MIN, AiBudgets.NOTE_BATCH_MAX)
+        val systemPrompt = PromptLoader.load(context, PROMPT_NOTE, bookSubject) + detailSuffix(detail)
         val batchPrompt = if (batchSize > 1) {
             systemPrompt + "\n\n" + PromptLoader.load(context, PROMPT_NOTE_BATCH)
         } else {
             systemPrompt
         }
+
+        val (totalUnits, cachedDone, pending) = collectPendingForChapter(
+            chapter, detail, bookSubject, llm.model, force, startOrdinal = 1,
+        )
+        if (totalUnits == 0) return@withContext NoteOutcome(0, 0, 0)
+        if (cachedDone > 0) onProgress(cachedDone, totalUnits)
+        if (pending.isEmpty()) return@withContext NoteOutcome(totalUnits, totalUnits, 0)
+
+        runPendingPool(
+            pending = pending,
+            totalUnits = totalUnits,
+            initialDone = cachedDone,
+            systemPrompt = systemPrompt,
+            batchPrompt = batchPrompt,
+            llm = llm,
+            detail = detail,
+            batchSize = batchSize,
+            aiGate = aiGate,
+        ) { d, t, _ -> onProgress(d, t) }
+    }
+
+    /**
+     * 全书跨章拼批讲解：把多章尚未命中缓存的讲解单元拉平按序切批，
+     * 消除单章末尾只剩 1~2 个单元时的批次浪费；每张卡仍独立带所属章上下文并落回所属章。
+     */
+    suspend fun runBook(
+        bookId: Long,
+        chapters: List<ChapterEntity>,
+        force: Boolean = false,
+        onProgress: suspend (done: Int, total: Int, currentTitle: String) -> Unit = { _, _, _ -> },
+    ): NoteOutcome = withContext(Dispatchers.IO) {
+        if (chapters.isEmpty()) return@withContext NoteOutcome(0, 0, 0)
+        val llm = settings.resolveLlm(LlmRole.NOTE)
+            ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
+        val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
+        val detail = settings.detailLevel()
+        val bookSubject = db.studyLoopDao().bookSubject(bookId) ?: DbValues.SUBJECT_LAW
+        val batchSize = settings.aiNoteBatch()
+            .coerceIn(AiBudgets.NOTE_BATCH_MIN, AiBudgets.NOTE_BATCH_MAX)
+        val systemPrompt = PromptLoader.load(context, PROMPT_NOTE, bookSubject) + detailSuffix(detail)
+        val batchPrompt = if (batchSize > 1) {
+            systemPrompt + "\n\n" + PromptLoader.load(context, PROMPT_NOTE_BATCH)
+        } else {
+            systemPrompt
+        }
+
+        var totalUnits = 0
+        var cachedDone = 0
+        val allPending = ArrayList<PendingWork>()
+        for (ch in chapters) {
+            val (chTotal, chCached, chPending) = collectPendingForChapter(
+                ch, detail, bookSubject, llm.model, force, startOrdinal = totalUnits + 1,
+            )
+            totalUnits += chTotal
+            cachedDone += chCached
+            allPending.addAll(chPending)
+        }
+        if (totalUnits == 0) return@withContext NoteOutcome(0, 0, 0)
+        if (cachedDone > 0) {
+            onProgress(cachedDone, totalUnits, allPending.firstOrNull()?.chapter?.title ?: chapters.first().title)
+        }
+        if (allPending.isEmpty()) return@withContext NoteOutcome(totalUnits, totalUnits, 0)
+
+        runPendingPool(
+            pending = allPending,
+            totalUnits = totalUnits,
+            initialDone = cachedDone,
+            systemPrompt = systemPrompt,
+            batchPrompt = batchPrompt,
+            llm = llm,
+            detail = detail,
+            batchSize = batchSize,
+            aiGate = aiGate,
+            onProgress = onProgress,
+        )
+    }
+
+    private suspend fun collectPendingForChapter(
+        chapter: ChapterEntity,
+        detail: String,
+        bookSubject: String,
+        modelName: String,
+        force: Boolean,
+        startOrdinal: Int,
+    ): Triple<Int, Int, List<PendingWork>> {
+        val paragraphs = db.paragraphDao().byChapter(chapter.id)
+        val memos = db.paraMemoDao().byChapterOnce(chapter.id)
         val units = enumerateUnits(paragraphs)
 
         // 孤儿清理在空单元早退之前：force 粗读全变 SKIP 时旧 note 行也会残留
         val unitParaIds = units.map { ParaIdsCodec.encode(it.members.map { m -> m.id }) }.toSet()
-        for (note in db.paraNoteDao().byChapterOnce(chapterId)) {
+        for (note in db.paraNoteDao().byChapterOnce(chapter.id)) {
             if (note.paraIds !in unitParaIds) db.paraNoteDao().deleteById(note.id)
         }
-        if (units.isEmpty()) return@withContext NoteOutcome(0, 0, 0)
+        if (units.isEmpty()) return Triple(0, 0, emptyList())
 
-        // 开跑前快照：缓存命中判定与生成中插库互不影响（本流水线是唯一写者）
-        val notesByParaIds = db.paraNoteDao().byChapterOnce(chapterId).associateBy { it.paraIds }
-
-        // 计数与中断点全走原子变量（多 lane 并发写）；失败 CAS 取最小序号做中断点，
-        // 与串行语义对齐（"中断于第 N 条"），在途批次不受影响跑完落库
-        val doneCount = AtomicInteger(0)
-        val generatedCount = AtomicInteger(0)
-        val interrupt = AtomicReference<UnitInterrupt?>(null)
-
-        // 缓存命中的先过掉（零调用），未命中的进 pending 再切批：命中的不占批位，
-        // 也不会让"批内夹心"（中间单元已缓存）打乱切批边界
-        val pending = ArrayList<PendingUnit>(units.size)
+        val notesByParaIds = db.paraNoteDao().byChapterOnce(chapter.id).associateBy { it.paraIds }
+        val pending = ArrayList<PendingWork>(units.size)
+        var cached = 0
         for ((i, unit) in units.withIndex()) {
             val paraIds = ParaIdsCodec.encode(unit.members.map { it.id })
             val existing = notesByParaIds[paraIds]
@@ -125,53 +198,80 @@ class NotePlanner(
             val unitNoteVer = unitMemoVersion(detail, bookSubject, unitMemos)
             if (!force && existing != null &&
                 existing.promptVersion == unitNoteVer &&
-                existing.model == noteModelActual &&
+                existing.model == modelName &&
                 existing.friendly.isNotBlank()
             ) {
-                onProgress(doneCount.incrementAndGet(), units.size)
+                cached++
                 continue
             }
-            pending.add(PendingUnit(unit, paraIds, unitMemos, unitNoteVer, i + 1))
+            val pu = PendingUnit(unit, paraIds, unitMemos, unitNoteVer, i + 1)
+            pending.add(PendingWork(chapter, paragraphs, pu, startOrdinal + i))
         }
-        if (pending.isEmpty()) return@withContext NoteOutcome(units.size, units.size, 0)
+        return Triple(units.size, cached, pending)
+    }
 
-        val batches = batchBy(pending, batchSize) { p -> p.texts.sumOf { it.length } }
-
-        // 批次级 N 路限流并发：共享游标的 worker 池，谁空闲谁领下一批。
+    private suspend fun runPendingPool(
+        pending: List<PendingWork>,
+        totalUnits: Int,
+        initialDone: Int,
+        systemPrompt: String,
+        batchPrompt: String,
+        llm: ResolvedLlm,
+        detail: String,
+        batchSize: Int,
+        aiGate: AiConcurrency,
+        onProgress: suspend (done: Int, total: Int, currentTitle: String) -> Unit,
+    ): NoteOutcome {
+        val doneCount = AtomicInteger(initialDone)
+        val generatedCount = AtomicInteger(0)
+        val interrupt = AtomicReference<UnitInterrupt?>(null)
+        val pausedByUser = AtomicBoolean(false)
+        val cancelRef = AtomicReference<CancellationException?>(null)
+        val progressLock = Mutex()
+        val batches = batchBy(pending, batchSize) { w -> w.unit.texts.sumOf { it.length } }
         val nextBatch = AtomicInteger(0)
+
         coroutineScope {
             repeat(minOf(aiGate.max, batches.size)) {
                 launch {
-                    // 熔断（渠道限流/额度耗尽）后不再领新批：整批立刻停，老板好切渠道
-                    while (interrupt.get() == null && !aiGate.breaker.isBlocked) {
+                    // 熔断/暂停后不再领新批：在途批次正常接收并落库
+                    while (interrupt.get() == null && !aiGate.isStopping) {
                         val bi = nextBatch.getAndIncrement()
                         if (bi >= batches.size) return@launch
                         coroutineContext.ensureActive()
                         val batch = batches[bi]
                         try {
                             if (batch.size == 1) {
-                                // 单单元路径（批大小 1）：老 prompt 老解析，与批次化前完全一致
-                                val p = batch[0]
-                                val plan = runUnitWithRetry(p, chapter, paragraphs, systemPrompt, llm, detail, aiGate)
-                                saveNote(p, plan, chapter.id, llm.model)
+                                val w = batch[0]
+                                val plan = runUnitWithRetry(
+                                    w.unit, w.chapter, w.paragraphs, systemPrompt, llm, detail, aiGate,
+                                )
+                                saveNote(w.unit, plan, w.chapter.id, llm.model)
                                 generatedCount.incrementAndGet()
-                                onProgress(doneCount.incrementAndGet(), units.size)
+                                val doneNow = doneCount.incrementAndGet()
+                                progressLock.withLock { onProgress(doneNow, totalUnits, w.chapter.title) }
                             } else {
-                                runBatch(
-                                    batch, chapter, paragraphs, systemPrompt, batchPrompt,
-                                    llm, detail, aiGate,
-                                ) { p, plan ->
-                                    saveNote(p, plan, chapter.id, llm.model)
+                                val pausedMidBatch = runBatch(
+                                    batch, systemPrompt, batchPrompt, llm, detail, aiGate,
+                                ) { w, plan ->
+                                    saveNote(w.unit, plan, w.chapter.id, llm.model)
                                     generatedCount.incrementAndGet()
-                                    onProgress(doneCount.incrementAndGet(), units.size)
+                                    val doneNow = doneCount.incrementAndGet()
+                                    progressLock.withLock { onProgress(doneNow, totalUnits, w.chapter.title) }
+                                }
+                                if (pausedMidBatch) {
+                                    pausedByUser.set(true)
+                                    return@launch
                                 }
                             }
                         } catch (e: CancellationException) {
+                            cancelRef.compareAndSet(null, e)
                             throw e
+                        } catch (e: AiPausedException) {
+                            pausedByUser.set(true)
+                            return@launch
                         } catch (e: Exception) {
-                            // 批量路径能报出具体是哪个单元失败（补跑时才知道序号）；
-                            // 批级失败（整批一个都没解析出来）退回本批第一个单元的序号
-                            val at = (e as? NoteUnitException)?.ordinal ?: batch.first().ordinal
+                            val at = (e as? NoteUnitException)?.ordinal ?: batch.first().globalOrdinal
                             val info = UnitInterrupt(
                                 at,
                                 e.message ?: (e::class.simpleName ?: "未知错误"),
@@ -184,17 +284,28 @@ class NotePlanner(
                 }
             }
         }
+        cancelRef.get()?.let { throw it }
         val stopped = interrupt.get()
-        NoteOutcome(
+        val paused = (pausedByUser.get() || (aiGate.pause?.isPaused == true && doneCount.get() < totalUnits)) &&
+            stopped == null
+        return NoteOutcome(
             doneUnits = doneCount.get(),
-            totalUnits = units.size,
+            totalUnits = totalUnits,
             generated = generatedCount.get(),
             interruptedAtUnit = stopped?.atUnit,
             interruptedReason = stopped?.reason,
+            paused = paused,
         )
     }
 
     // ---------- 单元与批次 ----------
+
+    private class PendingWork(
+        val chapter: ChapterEntity,
+        val paragraphs: List<ParagraphEntity>,
+        val unit: PendingUnit,
+        val globalOrdinal: Int,
+    )
 
     /** 一个待生成的讲解单元（缓存未命中）；ordinal = 章内 1-based 序号，只用于中断文案 */
     private class PendingUnit(
@@ -247,68 +358,68 @@ class NotePlanner(
 
     /**
      * 一批多个单元：一次请求 → 按 `<单元 id>` 切块解析（[NoteBatchParser]）→ 解析出来的
-     * 逐单元落库（部分成功即保留）→ 缺的单元退回单单元路径补跑。
-     *
-     * 为什么补跑而不是重发整批：截断/漏写只影响缺的那几条，重发整批等于把已经写好的
-     * 单元重烧一遍钱；补跑后最坏请求数（1 批 + 缺数）仍 ≤ 逐单元的总数，不比现状贵。
+     * 逐单元落库（部分成功即保留）→ 若未暂停/熔断，缺的单元退回单单元路径补跑。
+     * 返回 true = 因用户暂停提前收尾（已解析单元已落库，缺的单元留待继续）。
      */
     private suspend fun runBatch(
-        batch: List<PendingUnit>,
-        chapter: ChapterEntity,
-        paragraphs: List<ParagraphEntity>,
+        batch: List<PendingWork>,
         systemPrompt: String,
         batchPrompt: String,
         llm: ResolvedLlm,
         detail: String,
         aiGate: AiConcurrency,
-        onUnit: suspend (PendingUnit, NotePlan) -> Unit,
-    ) {
-        val parsed = runBatchWithRetry(batch, chapter, paragraphs, batchPrompt, llm, detail, aiGate)
+        onUnit: suspend (PendingWork, NotePlan) -> Unit,
+    ): Boolean {
+        val parsed = runBatchWithRetry(batch, batchPrompt, llm, detail, aiGate)
         val written = HashSet<Int>()
         for ((idx, plan) in parsed) {
             coroutineContext.ensureActive()
-            val p = batch[idx]
-            // 落库失败（事务已回滚）转成带序号的信号：中断点指向真正写失败的那条
+            val w = batch[idx]
             try {
-                onUnit(p, plan)
+                onUnit(w, plan)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                throw NoteUnitException(p.ordinal, e.message ?: "第 ${p.ordinal} 处讲解写入失败", e)
+                throw NoteUnitException(w.globalOrdinal, e.message ?: "第 ${w.globalOrdinal} 处讲解写入失败", e)
             }
             written.add(idx)
         }
-        // 缺的单元补跑：每单元最多 1 轮（runUnitWithRetry 内部已有 ATTEMPTS 次退避重试）
+        // 缺的单元补跑：仅在未暂停且未熔断时触发；每单元最多 1 轮
         for (i in batch.indices) {
             if (i in written) continue
+            if (aiGate.isStopping) {
+                if (aiGate.pause?.isPaused == true) return true
+                throw AiException(aiGate.breaker.blockedNow?.message ?: "渠道已停止", httpCode = 429)
+            }
             coroutineContext.ensureActive()
-            val p = batch[i]
+            val w = batch[i]
             val plan = try {
-                runUnitWithRetry(p, chapter, paragraphs, systemPrompt, llm, detail, aiGate)
+                runUnitWithRetry(w.unit, w.chapter, w.paragraphs, systemPrompt, llm, detail, aiGate)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: AiPausedException) {
+                return true
             } catch (e: Exception) {
                 throw NoteUnitException(
-                    p.ordinal,
-                    e.message ?: "第 ${p.ordinal} 处讲解补跑失败",
+                    w.globalOrdinal,
+                    e.message ?: "第 ${w.globalOrdinal} 处讲解补跑失败",
                     e,
                 )
             }
             try {
-                onUnit(p, plan)
+                onUnit(w, plan)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                throw NoteUnitException(p.ordinal, e.message ?: "第 ${p.ordinal} 处讲解写入失败", e)
+                throw NoteUnitException(w.globalOrdinal, e.message ?: "第 ${w.globalOrdinal} 处讲解写入失败", e)
             }
         }
+        return false
     }
 
     /** 批调用重试：整批一个单元都没解析出来才算失败（部分成功不重试，缺的走补跑） */
     private suspend fun runBatchWithRetry(
-        batch: List<PendingUnit>,
-        chapter: ChapterEntity,
-        paragraphs: List<ParagraphEntity>,
+        batch: List<PendingWork>,
         batchPrompt: String,
         llm: ResolvedLlm,
         detail: String,
@@ -319,9 +430,11 @@ class NotePlanner(
             try {
                 // 只把「一次请求」放进许可：退避等待在许可外，失败不会占着名额
                 return aiGate.withSlot {
-                    runBatchOnce(batch, chapter, paragraphs, batchPrompt, llm, detail)
+                    runBatchOnce(batch, batchPrompt, llm, detail, aiGate)
                 }
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: AiPausedException) {
                 throw e
             } catch (e: AiException) {
                 // 401/402/403/404 与额度耗尽：重试必撞同一面墙，直接中断（kind 由 AiClient 判定）
@@ -332,35 +445,20 @@ class NotePlanner(
             } catch (e: Exception) {
                 lastError = e
             }
-            // 退避可被熔断提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
-            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker)
+            // 退避可被熔断/暂停提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
+            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker, aiGate.pause)
         }
         throw lastError ?: PlannerException("本批讲解失败")
     }
 
     private suspend fun runBatchOnce(
-        batch: List<PendingUnit>,
-        chapter: ChapterEntity,
-        paragraphs: List<ParagraphEntity>,
+        batch: List<PendingWork>,
         batchPrompt: String,
         llm: ResolvedLlm,
         detail: String,
+        aiGate: AiConcurrency,
     ): Map<Int, NotePlan> {
-        // gist/terms 提到批级只发一次：逐单元重复发是纯浪费的输入 token
-        val userJson = buildString {
-            append("{\"gist\":").append(jsonEsc(chapter.gist.orEmpty()))
-            append(",\"terms\":").append(
-                jsonEsc(KeyTermsCodec.decode(chapter.keyTermsJson).joinToString("、") { it.term }),
-            )
-            append(",\"units\":[")
-            batch.forEachIndexed { i, p ->
-                if (i > 0) append(',')
-                append("{\"id\":").append(i).append(',')
-                append(unitFields(p, paragraphs))
-                append('}')
-            }
-            append("]}")
-        }
+        val userJson = buildBatchUserJson(batch)
         val raw = chatTextFn(
             ChatRequest(
                 baseUrl = llm.baseUrl, apiKey = llm.apiKey,
@@ -376,6 +474,7 @@ class NotePlanner(
                 rpmLimit = llm.rpmLimit,
                 inputPricePerMillion = llm.inputPricePerMillion,
                 outputPricePerMillion = llm.outputPricePerMillion,
+                shouldAbortRetry = { aiGate.isStopping },
                 messages = listOf(
                     AiMessage("system", batchPrompt),
                     AiMessage("user", userJson),
@@ -385,6 +484,63 @@ class NotePlanner(
         val parsed = NoteBatchParser.parse(raw, batch.indices.toSet())
         if (parsed.isEmpty()) throw PlannerException("本批讲解输出没有任何可解析的单元")
         return parsed
+    }
+
+    /**
+     * 单章批与跨章批共用 user JSON 构造：
+     * - 全批同章：沿用 `{"gist":..., "terms":..., "units":[...]}`（与旧行为逐字兼容）；
+     * - 跨多章：按所属章分组为 `{"chapters":[{"title":..., "gist":..., "terms":..., "units":[...]}]}`，
+     *   批内 unit.id 仍按 0..batch.size-1 连续编号，[NoteBatchParser] 零改动直接解析。
+     */
+    private fun buildBatchUserJson(batch: List<PendingWork>): String {
+        val distinctChapters = batch.map { it.chapter.id }.distinct()
+        if (distinctChapters.size <= 1) {
+            val chapter = batch.first().chapter
+            return buildString {
+                append("{\"gist\":").append(jsonEsc(chapter.gist.orEmpty()))
+                append(",\"terms\":").append(
+                    jsonEsc(KeyTermsCodec.decode(chapter.keyTermsJson).joinToString("、") { it.term }),
+                )
+                append(",\"units\":[")
+                batch.forEachIndexed { i, w ->
+                    if (i > 0) append(',')
+                    append("{\"id\":").append(i).append(',')
+                    append(unitFields(w.unit, w.paragraphs))
+                    append('}')
+                }
+                append("]}")
+            }
+        }
+        // 按章连续归组（保持批内全局单元顺序）
+        val groups = ArrayList<Pair<ChapterEntity, MutableList<Pair<Int, PendingWork>>>>()
+        for ((globalIdx, w) in batch.withIndex()) {
+            val last = groups.lastOrNull()
+            if (last != null && last.first.id == w.chapter.id) {
+                last.second.add(globalIdx to w)
+            } else {
+                groups.add(w.chapter to mutableListOf(globalIdx to w))
+            }
+        }
+        return buildString {
+            append("{\"chapters\":[")
+            groups.forEachIndexed { gi, (chapter, items) ->
+                if (gi > 0) append(',')
+                append("{\"title\":").append(jsonEsc(chapter.title))
+                append(",\"gist\":").append(jsonEsc(chapter.gist.orEmpty()))
+                append(",\"terms\":").append(
+                    jsonEsc(KeyTermsCodec.decode(chapter.keyTermsJson).joinToString("、") { it.term }),
+                )
+                append(",\"units\":[")
+                items.forEachIndexed { ui, (id, w) ->
+                    if (ui > 0) append(',')
+                    append("{\"id\":").append(id).append(',')
+                    append(unitFields(w.unit, w.paragraphs))
+                    append('}')
+                }
+                append("]}")
+            }
+            append("]}")
+        }
     }
 
     /** 单单元 prompt 的字段段（不含外层大括号）：单单元路径与批路径共用同一套字段 */
@@ -435,9 +591,11 @@ class NotePlanner(
             try {
                 // 只把「一次请求」放进许可：退避等待在许可外，失败不会占着名额
                 return aiGate.withSlot {
-                    runUnitOnce(p, chapter, paragraphs, systemPrompt, llm, detail)
+                    runUnitOnce(p, chapter, paragraphs, systemPrompt, llm, detail, aiGate)
                 }
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: AiPausedException) {
                 throw e
             } catch (e: AiException) {
                 // 401/402/403/404 与额度耗尽：重试必撞同一面墙，直接中断（kind 由 AiClient 判定）
@@ -448,8 +606,8 @@ class NotePlanner(
             } catch (e: Exception) {
                 lastError = e
             }
-            // 退避可被熔断提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
-            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker)
+            // 退避可被熔断/暂停提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
+            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker, aiGate.pause)
         }
         throw lastError ?: PlannerException("本单元讲解失败")
     }
@@ -461,6 +619,7 @@ class NotePlanner(
         systemPrompt: String,
         llm: ResolvedLlm,
         detail: String,
+        aiGate: AiConcurrency,
     ): NotePlan {
         val userJson = buildString {
             append("{\"gist\":").append(jsonEsc(chapter.gist.orEmpty()))
@@ -486,6 +645,7 @@ class NotePlanner(
                     rpmLimit = llm.rpmLimit,
                     inputPricePerMillion = llm.inputPricePerMillion,
                     outputPricePerMillion = llm.outputPricePerMillion,
+                    shouldAbortRetry = { aiGate.isStopping },
                     messages = listOf(
                         AiMessage("system", systemPrompt),
                         AiMessage("user", userJson),

@@ -2,7 +2,9 @@ package com.studyfriend.app.data.study
 
 import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.ai.AiPauseController
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +57,8 @@ class NoteRunner(
     private val chatTextFn: ChatTextFn,
     scope: CoroutineScope,
     gate: AiGate = AiGate(),
-) : AiTaskRunner<NoteRunState>(gate, scope) {
+    pauseController: AiPauseController? = null,
+) : AiTaskRunner<NoteRunState>(gate, scope, pauseController) {
     constructor(
         db: StudyDatabase,
         context: Context,
@@ -73,18 +76,32 @@ class NoteRunner(
     override fun queuedState(id: Long): NoteRunState = NoteRunState.Queued(id)
     override fun failureState(id: Long, message: String, keyIssue: Boolean) =
         NoteRunState.Failed(id, message, keyIssue)
+    override fun pausedState(id: Long, message: String) = NoteRunState.Interrupted(id, message)
+    override fun onTaskPaused(id: Long, message: String) {
+        pauseController?.registerResumable("段落讲解") { start(id) }
+    }
 
     /** 启动（或替换）一章的批量讲解。force=true 全部重生成（忽略缓存）。 */
-    fun start(chapterId: Long, force: Boolean = false) = launchTask(chapterId, "讲解启动失败") {
+    fun start(chapterId: Long, force: Boolean = false): Unit = launchTask(chapterId, "讲解启动失败") {
         setState(NoteRunState.Running(chapterId, 0, 0))
-        val outcome = NotePlanner(db, context, settings, chatTextFn)
+        val gate = AiConcurrency(settings.aiMaxConcurrency(), pause = pauseController)
+        val outcome = NotePlanner(db, context, settings, chatTextFn, gate)
             .run(chapterId, force = force) { done, total ->
                 setState(NoteRunState.Running(chapterId, done, total))
             }
+        if (outcome.paused) {
+            pauseController?.registerResumable("段落讲解") { start(chapterId, force) }
+        }
         finishState(chapterId, outcome)
     }
 
     private fun finishState(chapterId: Long, outcome: NoteOutcome): NoteRunState {
+        if (outcome.paused) {
+            return NoteRunState.Interrupted(
+                chapterId,
+                "已暂停（已完成 ${outcome.doneUnits}/${outcome.totalUnits} 条讲解，已完成部分已保存，随时可继续）",
+            )
+        }
         val at = outcome.interruptedAtUnit
         if (at != null) {
             return NoteRunState.Interrupted(

@@ -1,0 +1,11 @@
+{
+ "acks": {
+  "M7-应用自更新.md": {
+   ".github/workflows/build-release.yml": {
+    "sha1": "17cea5581267b3ca980decfab19cb1d5e80a3c4b",
+    "note": "前序提交 4599fda 仅调整 CI runner swapfile 命名，不涉及自更新逻辑",
+    "acked_at": "2026-12-12 23:10:56"
+   }
+  }
+ }
+}

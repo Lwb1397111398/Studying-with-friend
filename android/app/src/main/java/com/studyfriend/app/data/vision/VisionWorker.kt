@@ -81,12 +81,19 @@ class VisionWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 val jobs = Channel<PageJob>(capacity = 8)
                 val lanes = transcribers.map { transcriber ->
                     launch(Dispatchers.IO) {
-                        for (job in jobs) consume(jobs, transcriber, job, dao)
+                        for (job in jobs) {
+                            if (app.aiPauseController.isPaused) break
+                            consume(jobs, transcriber, job, dao)
+                        }
                     }
                 }
                 var renderer: PdfPageRenderer? = null
                 try {
                     for (item in pending) {
+                        if (app.aiPauseController.isPaused) {
+                            Log.i(TAG, "pause requested → stop queuing new pages (in-flight pages finish safely)")
+                            break
+                        }
                         if (figureGateSkip(item.pageNo, figurePages, item.lowQuality)) {
                             Log.w(
                                 TAG,
@@ -124,11 +131,13 @@ class VisionWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         }
 
         // 全部页到终态（含 FAILED 定格）→ 尝试把已转写内容重建进书；
-        // 仍有 PENDING（本轮有页转写失败但未达 attempts 上限）→ retry 自动重排：
-        // 否则这些页要等下次冷启动/设置保存才被再消化（C3a 实录 F3：页 5 卡 6 分钟）。
-        // 收敛性：每轮失败 attempts+1，达 MAX_PAGE_ATTEMPTS 定格 FAILED，终态必达
+        // 若是用户暂停且仍有 PENDING 页：直接返回 success 不立即触发 WorkManager 自动重试，
+        // 避免用户点暂停后后台又偷偷重排打新请求；重跑由设置变更或下次启动触发。
         if (dao.byBook(bookId).none { it.status == DbValues.VQ_PENDING }) {
             VisionRebuilder.rebuildIfSafe(db, applicationContext, bookId)
+            return Result.success()
+        }
+        if (app.aiPauseController.isPaused) {
             return Result.success()
         }
         return Result.retry()

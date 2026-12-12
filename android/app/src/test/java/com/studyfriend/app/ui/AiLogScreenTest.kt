@@ -6,6 +6,7 @@ import androidx.compose.ui.test.performClick
 import com.studyfriend.app.data.ai.AiLogSession
 import com.studyfriend.app.data.ai.AiLogState
 import com.studyfriend.app.ui.screens.AiLogCard
+import com.studyfriend.app.ui.screens.AiPauseControlCard
 import com.studyfriend.app.ui.screens.timingLine
 import com.studyfriend.app.ui.screens.volumeLine
 import com.studyfriend.app.ui.theme.StudyFriendTheme
@@ -147,5 +148,74 @@ class AiLogScreenTest {
         val line = volumeLine(done)
         assertTrue(line!!.contains("共 4 字"))
         assertTrue(line.contains("1200 tok"))
+    }
+
+    @Test
+    fun pauseControlCard_activeShowsPauseButtonAndInvokesCallback() {
+        var pausedCalled = 0
+        compose.setContent {
+            StudyFriendTheme {
+                AiPauseControlCard(
+                    hasActiveWork = true,
+                    isPaused = false,
+                    inFlightCount = 3,
+                    gateLabel = "全书分析",
+                    resumableLabel = null,
+                    onPause = { pausedCalled++ },
+                    onForceStop = {},
+                    onResume = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithText("全书分析 运行中 · 当前 3 路在途").assertExists()
+        compose.onNodeWithText("暂停新请求").performClick()
+        assertEquals(1, pausedCalled)
+    }
+
+    @Test
+    fun pauseControlCard_drainingShowsWaitMessageAndForceStop() {
+        var forceStopped = 0
+        compose.setContent {
+            StudyFriendTheme {
+                AiPauseControlCard(
+                    hasActiveWork = true,
+                    isPaused = true,
+                    inFlightCount = 2,
+                    gateLabel = "全书分析",
+                    resumableLabel = null,
+                    onPause = {},
+                    onForceStop = { forceStopped++ },
+                    onResume = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithText("等待当前 2 路流式输出收尾并保存", substring = true).assertExists()
+        compose.onNodeWithText("立即强停").performClick()
+        assertEquals(1, forceStopped)
+    }
+
+    @Test
+    fun pauseControlCard_pausedShowsResumeButtonAndInvokesCallback() {
+        var resumed = 0
+        compose.setContent {
+            StudyFriendTheme {
+                AiPauseControlCard(
+                    hasActiveWork = false,
+                    isPaused = true,
+                    inFlightCount = 0,
+                    gateLabel = null,
+                    resumableLabel = "全书分析《民法》",
+                    onPause = {},
+                    onForceStop = {},
+                    onResume = { resumed++ },
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithText("已暂停 · 在途内容已全部保存").assertExists()
+        compose.onNodeWithText("继续全书分析《民法》").performClick()
+        assertEquals(1, resumed)
     }
 }

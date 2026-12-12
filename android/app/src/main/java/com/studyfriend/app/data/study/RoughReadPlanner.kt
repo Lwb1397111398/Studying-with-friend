@@ -4,11 +4,12 @@ import android.content.Context
 import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiBudgets
 import com.studyfriend.app.data.ai.AiClient
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiException
 import com.studyfriend.app.data.ai.AiMessage
-import com.studyfriend.app.data.ai.AiBudgets
+import com.studyfriend.app.data.ai.AiPausedException
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.PromptLoader
 import com.studyfriend.app.data.db.ChapterEntity
@@ -76,6 +77,7 @@ data class RoughReadOutcome(
     val mergeDegraded: Boolean, // 归并失败，写了降级值
     val mergeKeptOld: Boolean,  // 归并失败且非 force 且旧 gist 非空，保留旧值
     val unitCount: Int,         // 全章讲解单元数（explain 段 + group 组），>10 UI 提示
+    val paused: Boolean = false,
 )
 
 /** 章级 key_terms 的 JSON 编解码（keyTermsJson 列，形如 [{"term","plain"}]） */
@@ -162,6 +164,7 @@ class RoughReadPlanner(
         val doneCount = AtomicInteger(0)
         val skippedCount = AtomicInteger(0) // 续跑跳过的已完成块数（断点续跑证据，UI 显示「续跑」用）
         val interrupt = AtomicReference<BlockInterrupt?>(null)
+        val pausedByUser = java.util.concurrent.atomic.AtomicBoolean(false)
         val nextIdx = AtomicInteger(0)
         // 子协程里抛出的 CancellationException 不会自己冒泡（coroutineScope 视之为该子协程的
         // 自身取消）——手工接住再转抛，保持「取消一路传到 Runner」的旧语义
@@ -180,8 +183,8 @@ class RoughReadPlanner(
                 coroutineScope {
                     repeat(minOf(aiGate.max, blocks.size)) {
                         launch {
-                            // 熔断（渠道限流/额度耗尽）后不再领新块：整批立刻停，老板好切渠道
-                            while (interrupt.get() == null && !aiGate.breaker.isBlocked) {
+                            // 熔断/暂停后不再领新块：整批立刻停，在途块跑完正常落库
+                            while (interrupt.get() == null && !aiGate.isStopping) {
                                 val bi = nextIdx.getAndIncrement()
                                 if (bi >= blocks.size) return@launch
                                 coroutineContext.ensureActive()
@@ -198,7 +201,7 @@ class RoughReadPlanner(
                                         block, bi, systemPrompt, blocks.size, chapterChars, noteLlm, aiGate,
                                     )
                                     coroutineContext.ensureActive() // 重试间隙取消：立即退出，已完成块保留
-                                    applyDecisions(block, outcome.decisions)
+                                    applyDecisions(db, block.paragraphs, outcome.decisions)
                                     blockGists[bi] = outcome.plan.gist.take(200)
                                     blockTerms[bi] = outcome.plan.keyTerms.take(10)
                                         .map { KeyTermsCodec.TermPlain(it.term.take(30), it.plain.take(60)) }
@@ -207,6 +210,9 @@ class RoughReadPlanner(
                                 } catch (e: CancellationException) {
                                     cancelRef.compareAndSet(null, e)
                                     throw e
+                                } catch (e: AiPausedException) {
+                                    pausedByUser.set(true)
+                                    return@launch
                                 } catch (e: Exception) {
                                     // 中断点取最小失败块序号（多 lane 并发下与串行「中断于第 N 块」对齐）；
                                     // 设上之后其他 lane 不再领新块，在途块跑完正常落库
@@ -229,11 +235,11 @@ class RoughReadPlanner(
                 rollbackReadingIfNoProgress(chapter, doneCount.get(), markedReading)
                 throw e
             }
-            // 中断且零成果（0 块完成、无 gist）：回滚「在读」→ 未读（实景轮 2026-11-21
-            // 实录——429 限流首块即挂，章永远卡「在读 0/0」，粗读按钮全禁用）。有部分
-            // 成果（done>0 或 gist 已有）时保留 READING：它真实反映「读到一半」的进度，
-            // 重跑时空转保护仍按段落 aiAction 续跑不烧钱。
-            if (interrupt.get() != null && markedReading && doneCount.get() == 0 && chapter.gist == null) {
+            if (aiGate.pause?.isPaused == true && doneCount.get() < blocks.size) {
+                pausedByUser.set(true)
+            }
+            // 中断/暂停且零成果（0 块完成、无 gist）：回滚「在读」→ 未读
+            if ((interrupt.get() != null || pausedByUser.get()) && markedReading && doneCount.get() == 0 && chapter.gist == null) {
                 db.chapterDao().updateReadState(chapterId, DbValues.READ_NOT)
             }
         } else {
@@ -243,18 +249,25 @@ class RoughReadPlanner(
         val done = doneCount.get()
         val interruptedAt = interrupt.get()?.atBlock
         val interruptedReason = interrupt.get()?.reason
+        val paused = pausedByUser.get() || (aiGate.pause?.isPaused == true && done < blocks.size)
 
         var degraded = false
         var keptOld = false
-        if (interruptedAt == null) {
+        if (interruptedAt == null && !paused) {
             if (blocks.size == 1 && blockGists[0] != null) {
                 // 单块章且块已跑（计划 §2.4）：直接用该块 gist/key_terms，不发归并调用
                 saveOverview(chapter, blockGists[0]!!, blockTerms[0])
+            } else if (aiGate.pause?.isPaused == true) {
+                pausedByUser.set(true)
             } else {
                 // 多块归并；或单块 mergeOnly（blockGists 空，走库标注重建要点后归并）
                 val merge = mergeOverview(chapter, blocks, blockGists, blockTerms, mainLlm, keepOldIfFail = !force, aiGate = aiGate, bookSubject = bookSubject)
-                degraded = merge.degraded
-                keptOld = merge.keptOld
+                if (merge.paused) {
+                    pausedByUser.set(true)
+                } else {
+                    degraded = merge.degraded
+                    keptOld = merge.keptOld
+                }
             }
         }
 
@@ -271,6 +284,7 @@ class RoughReadPlanner(
                         it.role != DbValues.ROLE_FIGURE
                 },
             ),
+            paused = pausedByUser.get(),
         )
     }
 
@@ -309,9 +323,11 @@ class RoughReadPlanner(
             try {
                 // 只把「一次请求」放进许可：退避等待在许可外，失败不会占着名额
                 return aiGate.withSlot {
-                    runBlockOnce(block, blockIndex, systemPrompt, blockTotal, chapterChars, noteLlm)
+                    runBlockOnce(block, blockIndex, systemPrompt, blockTotal, chapterChars, noteLlm, aiGate)
                 }
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: AiPausedException) {
                 throw e
             } catch (e: AiException) {
                 // 401/402/403/404 与额度耗尽：重试必撞同一面墙，直接中断（kind 由 AiClient 判定）
@@ -322,8 +338,8 @@ class RoughReadPlanner(
             } catch (e: Exception) {
                 lastError = e
             }
-            // 退避可被熔断提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
-            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker) // 末次失败不再等
+            // 退避可被熔断/暂停提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
+            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker, aiGate.pause) // 末次失败不再等
         }
         throw lastError ?: PlannerException("本块执行失败")
     }
@@ -335,6 +351,7 @@ class RoughReadPlanner(
         blockTotal: Int,
         chapterChars: Int,
         noteLlm: ResolvedLlm,
+        aiGate: AiConcurrency,
     ): BlockOutcome {
         val budget = PlanParser.unitBudget(block.chars, chapterChars, blockTotal)
         val filled = systemPrompt
@@ -354,6 +371,7 @@ class RoughReadPlanner(
             rpmLimit = noteLlm.rpmLimit,
             inputPricePerMillion = noteLlm.inputPricePerMillion,
             outputPricePerMillion = noteLlm.outputPricePerMillion,
+            shouldAbortRetry = { aiGate.isStopping },
             // 推理型模型的思考 token 计入 max_tokens：预算不足会被思考吃光、正文截断
             maxTokens = (block.paragraphs.size * AiBudgets.ROUGH_READ_PER_PARA_TOKENS + AiBudgets.ROUGH_READ_BASE_TOKENS)
                 .coerceIn(AiBudgets.OUTPUT_TOKENS_ROUGH_MIN, AiBudgets.OUTPUT_TOKENS_ROUGH_MAX),
@@ -378,22 +396,9 @@ class RoughReadPlanner(
         append("]}")
     }
 
-    /** 块结果落库：标注段写 aiAction/groupId/why（groupId=组首段 idx）；容忍阈值内缺标段显式记 SKIP，防重跑命中不了断点缓存 */
-    private suspend fun applyDecisions(block: RoughReadBlock, decisions: Map<Int, Decision>) {
-        for (p in block.paragraphs) {
-            val d = decisions[p.idx]
-            if (d == null) {
-                db.paragraphDao().updateAiAction(p.id, AiAction.SKIP.name, null, null)
-            } else {
-                val groupId = if (d.action == AiAction.GROUP) d.groupStart?.toLong() else null
-                db.paragraphDao().updateAiAction(p.id, d.action.name, groupId, d.why)
-            }
-        }
-    }
-
     // ---------- 归并 ----------
 
-    private class MergeResult(val degraded: Boolean, val keptOld: Boolean)
+    private class MergeResult(val degraded: Boolean, val keptOld: Boolean, val paused: Boolean = false)
 
     private suspend fun mergeOverview(
         chapter: ChapterEntity,
@@ -436,6 +441,7 @@ class RoughReadPlanner(
                             rpmLimit = mainLlm.rpmLimit,
                             inputPricePerMillion = mainLlm.inputPricePerMillion,
                             outputPricePerMillion = mainLlm.outputPricePerMillion,
+                            shouldAbortRetry = { aiGate.isStopping },
                             // 原值 800 会被推理模型的思考 token 吃光导致正文截断
                             maxTokens = AiBudgets.OUTPUT_TOKENS_ROUGH_MIN,
                             messages = listOf(
@@ -451,14 +457,24 @@ class RoughReadPlanner(
                 return MergeResult(degraded = false, keptOld = false)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: AiPausedException) {
+                return MergeResult(degraded = false, keptOld = false, paused = true)
             } catch (e: AiException) {
                 lastError = e
                 if (!e.retryable) break // 鉴权/额度耗尽：重试必败，直接进降级分支
             } catch (e: Exception) {
                 lastError = e
             }
-            // 归并失败不影响块成果，所以熔断时不等退避档位，直接进降级分支（旧 gist 保留）
-            if (attempt < ATTEMPTS - 1 && aiGate.breaker.awaitTrip(backoffDelayMs(lastError, attempt))) break
+            // 归并失败不影响块成果，所以熔断时不等退避档位，直接进降级分支（旧 gist 保留）；若暂停则直接退出保留断点
+            if (attempt < ATTEMPTS - 1) {
+                try {
+                    plannerBackoff(lastError, attempt, aiGate.breaker, aiGate.pause)
+                } catch (e: AiPausedException) {
+                    return MergeResult(degraded = false, keptOld = false, paused = true)
+                } catch (e: AiException) {
+                    if (!e.retryable || aiGate.breaker.isBlocked) break
+                }
+            }
         }
 
         // 归并失败：非 force 且旧 gist 非空 → 保留旧值；否则（force 重标注 / 首次）写降级新值
@@ -506,6 +522,23 @@ class RoughReadPlanner(
         internal fun sampleForClassify(text: String): String {
             if (text.length <= SAMPLE_HEAD + SAMPLE_TAIL) return text
             return text.take(SAMPLE_HEAD) + "…" + text.takeLast(SAMPLE_TAIL)
+        }
+
+        /** 块结果落库：标注段写 aiAction/groupId/why；容忍阈值内缺标段显式记 SKIP，防重跑命中不了断点缓存 */
+        internal suspend fun applyDecisions(
+            db: StudyDatabase,
+            paragraphs: List<ParagraphEntity>,
+            decisions: Map<Int, Decision>,
+        ) {
+            for (p in paragraphs) {
+                val d = decisions[p.idx]
+                if (d == null) {
+                    db.paragraphDao().updateAiAction(p.id, AiAction.SKIP.name, null, null)
+                } else {
+                    val groupId = if (d.action == AiAction.GROUP) d.groupStart?.toLong() else null
+                    db.paragraphDao().updateAiAction(p.id, d.action.name, groupId, d.why)
+                }
+            }
         }
     }
 }

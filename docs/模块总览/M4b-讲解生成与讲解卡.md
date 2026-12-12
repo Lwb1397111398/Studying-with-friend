@@ -12,9 +12,9 @@
 | join 模式自替换 | start 捕获旧 job → cancel → 新协程 `old?.join()` 后再 tryBegin——旧 job 的 finally gate.end() 必先于 join 返回，消除"cancel 异步、旧锁未释放、新任务假失败"竞态；stop() 只 cancel 不清 job 引用（供下次 join） |
 | 讲解单元枚举 | `enumerateUnits`：EXPLAIN 段→单段单元；GROUP 按 groupId 值聚合（与 M4a countUnits 口径一致），锚=组内 idx==groupId 成员、缺失（孤儿组员）回退组内最小 idx；组员<2 退化单段、>3 截前 3；SKIP/NONE/groupId null 不成单元 |
 | 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 分批 chat 文本流（**批次级 N 路并发**，N = 设置页「AI 最大并发」，1 = 全串联；单元级重试 3 次，`AiException.retryable=false` 的直断=鉴权/额度耗尽；退避可被渠道熔断提前唤醒）→ 标签解析 → 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
-| **批次化（2026-12-12 请求合并）** | 一次请求打包 1~8 个讲解单元（设置页「讲解批大小」，默认 3，1 = 逐单元旧行为）。批调用在学科化 `explain_note` 之后追加 `explain_note_batch.txt`（输入改 `units[]`、输出用 `<单元 id="N">` 包裹、六个标签规则一字不变）；`NoteBatchParser` 切块复用 `NoteTaggedParser`；**部分成功即落库**，缺的单元退回单单元路径补跑（每单元最多 1 轮），不重发整批。gist/terms 提到批级只发一次。单章 8 单元：10~12 次请求 → 5~7 次 |
+| **跨章批次化（2026-12-12 请求合并与跨章拼批升级）** | 一次请求打包 1~10 个讲解单元（AI 页「讲解批大小」，默认 5，1 = 逐单元旧行为）。单章入口 `run()` 用 `units[]`；全书分析入口 `NotePlanner.runBook()` 把未缓存单元跨越章界混合凑批（同批跨多章时打包为 `{"chapters":[...]}`，单批唯一一章自动退回 `units[]`；输入字数上限 `NOTE_BATCH_CHARS_MAX = 80_000`）。批调用在学科化 `explain_note` 之后追加 `explain_note_batch.txt`（已消除"批大就少写细节"的减量表述）；`NoteBatchParser` 按整批序号捞取 `<单元 id="N">` 并按各单元所属章校验 `〔p编号〕` 白名单；**部分成功即落库**，缺单元退回单单元路径补跑；接入 `AiPauseController` 后暂停触发时跳过补跑并保住已落库卡片。 |
 | 缓存判定 | paraIds 精确匹配 + promptVersion==NOTE_VERSION + friendly 非空三条件；版本过期/force 先删旧行再重生成，插入前再删一次防重 |
-| prompt 输入 | 章 gist/terms（批路径只发一次）+ 组内 why（"；"连接）+ 前后段各 200 字 + 段落文本（每段 10000、合计 40000 封顶，余量耗尽即止不出空串条目）；temperature 0.5 / maxTokens = `AiBudgets.noteBatchTokens(批大小, 详略档)`（批 1 = 16000，批 8 深入 = 18000 → 上限 32768） |
+| prompt 输入 | 章 gist/terms（按批或按分组只发一次）+ 组内 why（"；"连接）+ 前后段各 200 字 + 段落文本（每段 10000、合计 40000 封顶，批输入总字数 `NOTE_BATCH_CHARS_MAX = 80_000`）；temperature 0.5 / maxTokens = `AiBudgets.noteBatchTokens(批大小, 详略档)`（`OVERHEAD_TOKENS = 3_000`，上限 32768） |
 | 输出规整 | NoteParser：friendly 缺失按单元失败走重试；title 回退锚段前 16 字；analogy 80 / keyPoints 过滤截 5 条各 30 字 / memoryHook 40 / check_questions 过滤截 3（M5 自测卡输入） |
 | 讲解工具条四态 | NoteBar（ActionBar 之下、要点卡之上）：进行中（进度 x/y+停止）/ 另一任务占用（禁用提示）/ 全部生成（N 处+重新生成）/ 部分·无（"让搭子讲解本章（共 N 处）"或"继续生成（已有 x/N）"）；中断原因以小字同现；单元空不渲染；状态按数据推导，进程重启可恢复"继续"入口 |
 | force 二次确认 | "重新生成"先弹确认框（覆盖现有讲解），确认才 force=true |
@@ -33,10 +33,10 @@
 
 ```
 data/ai/AiGate.kt               全局互斥 Gate（Mutex.tryLock + label/busy StateFlow）
-data/ai/AiBudgets.kt            批大小常量 + noteBatchTokens(批大小, 详略档) 输出预算
-data/study/NoteModels.kt        ExplainUnit/enumerateUnits/textsForPrompt/promptChars/batchUnits/batchBy/NoteTaggedParser/NoteBatchParser/ParaIdsCodec
-data/study/NotePlanner.kt       流水线：枚举→孤儿清理→缓存→切批→批调用→部分落库→缺单元补跑→先删后插
-data/study/NoteRunner.kt        全局单例：唯一 Job、五态 StateFlow、start/stop、join 模式自替换
+data/ai/AiBudgets.kt            批大小常量（1..10 默认 5、OVERHEAD_TOKENS=3_000）+ noteBatchTokens(批大小, 详略档)
+data/study/NoteModels.kt        ExplainUnit/enumerateUnits/textsForPrompt/NOTE_BATCH_CHARS_MAX(80_000)/batchUnits/NoteBatchParser
+data/study/NotePlanner.kt       流水线 run()（单章）与 runBook()（跨章拼批 {"chapters":[...]} + 部分落库 + 暂停安全跳过补跑）
+data/study/NoteRunner.kt        全局单例：唯一 Job、五态 StateFlow、start/stop、pauseController 续跑登记
 data/study/RoughReadRunner.kt   join 模式改造 + gate 注入（与讲解共用 AiGate）
 data/study/RoughReadPlanner.kt  AiClientChatJsonFn 注入点 + 共享顶层 jsonEsc
 data/db/Daos.kt                 ParaNoteDao：byChapterFlow/byChapterOnce/deleteByParaIds/deleteById
@@ -76,7 +76,7 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 14. **构建备忘**：release 用 1280m 堆（M4a 踩坑 11 沿用）；测试与双 APK 一条命令跑齐 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease`。
 15. **批次化不升 NOTE_VERSION（2026-12-12 留档决策）**：批次化只改"怎么发"（一次发几个单元、批输出怎么包裹），产物规格（`ParaNoteEntity` 六字段、六个标签、字数区间）完全不变，两条路径产出的卡结构一致。升版本号会让老板机器上所有已生成讲解卡全部失效重生成，直接违反"防烧钱"红线。**质量若在实测中明显变差，回退手段是"讲解批大小调回 1"，不是升版本号清缓存。**
 16. **批 prompt 用"叠加"而不是"复制"**：批次说明单独放 `explain_note_batch.txt`，运行时拼在学科化 `explain_note(_humanities/_stem).txt` 之后。理由是三个学科变体各复制一份批版会立刻漂移（改了单单元版忘了改批版）；叠加以单单元版为唯一真相源，学科语气零损失（`PromptLoader` 找不到 `explain_note_batch_humanities` 会平滑回退本文件）。
-17. **批次化的天花板是输出不是输入**：输入侧已有十万字预算，卡住的是每单元 1000~1400 字正文。因此批大小上限 8 由 `noteBatchTokens` 反推（8 × 2000(深入) + 2000 开销 ≤ 32768），不是拍的。**批内输入字符另设 60000 硬上限**（`NOTE_BATCH_CHARS_MAX`）：一个单元最多 40000 字，批 8 会到 32 万字，光按单元数切批会撑爆上下文——切批必须同时看单元数与字符数。
+17. **批次化的天花板是输出不是输入**：输入侧已有十万字预算，卡住的是每单元 1000~1400 字正文。因此批大小上限 10 由 `noteBatchTokens` 与上下文预算协同确定（`OVERHEAD_TOKENS = 3_000`，封顶 `32768`），**批内输入字符另设 80000 硬上限**（`NOTE_BATCH_CHARS_MAX`）：既让跨章小单元充分凑够默认 5 单元甚至 10 单元，又严格守住单次输入远低于 20 万 token。
 18. **部分成功即落库 + 缺单元单路径补跑**（不是重发整批）：批输出被截断时，重发整批等于把已写好的单元重烧一遍钱；补跑后最坏请求数（1 批 + 缺数）仍 ≤ 逐单元的总数，不比现状贵。补跑用单单元 prompt（批说明里的 `units[]` 对单单元调用是噪音）。
 19. **补跑失败要报准序号**：`NoteUnitException(ordinal)` 专为"中断于第 N 条"服务——不做这个信号，中断点会退化成"批首单元序号"，UI 上的小字会把责任指到没出错的那条。
 20. **默认批 3 会改既有测试的调用计数**：`NotePlannerTest`（10 处 `assertEquals(n, noteCalls)`）、`PromptAndPlannerCalibrationTest`、`ChapterAnalysisRunnerTest`、`BookAnalysisRunnerTest`、`LongTaskCoordinatorTest` 全是"N 单元 = N 次调用"口径，**必须显式 `saveAiNoteBatch(1)` 锁死**（不是放宽断言）；批路径的默认设置端到端由 `ChapterAnalysisRunnerTest.runChapter_defaultBatchSizePacksUnitsIntoOneRequest` 单独覆盖。
@@ -117,6 +117,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-12 · **请求合并批次化上线**（`docs/plans/2026-12-12-请求合并批次化`）：讲解从"一个单元一次请求"改为"一次请求打包 1~8 个单元（默认 3）"——新增 `explain_note_batch.txt`（叠在学科化 explain_note 之后）、`NoteBatchParser`（切块复用 `NoteTaggedParser`、截断兜底、幻觉 id 丢弃）、`batchBy`/`batchUnits` 切批（单元数 + 60000 字符双上限）、`AiBudgets.noteBatchTokens`、设置页「讲解批大小」+ `SettingsRepository.aiNoteBatch`（settings KV，无 Room 迁移）。`NotePlanner` 改为"领批 → 批调用 → 部分落库 → 缺单元单路径补跑"，`NOTE_VERSION` 不动（决策 15）。单章 8 单元：10~12 次请求 → 5~7 次（−45%），输入 token 约 −15%。真机项留验：批 3 靠后单元的细致度观感、批调用耗时与首卡延迟、真实 429 下行为。
-
-（历史）**渠道熔断接入讲解流水线**：单元级重试不再无脑撞墙——`AiException.retryable` 收口（401/402/403/404 与额度耗尽直断），退避等待改为可被 `AiChannelBreaker` 提前唤醒，`stillBlocked` 后不再领新单元。十并发下撞限流/额度耗尽时整批立刻停，中断原因直接写「请切换渠道后重试」。（历史）并发测试竞态修复：PromptAndPlannerCalibrationTest 改用 AtomicInteger、Collections.synchronizedList 与单线程 SQLite 执行器，消除默认 3 路并发下测试替身计数抖动（3/3 通过，M4b 生产逻辑不变）。
+2026-12-12 · 讲解合批扩至跨章拼批与 1~10 单元上限：`NotePlanner.runBook()` 与统一并发池支持全书阶段把不足一批的多章剩余单元跨章凑批（`{"chapters":[...]}`）并按单元所属章隔离 `〔p编号〕` 校验；`NOTE_BATCH_MAX` 由 8 调至 10（默认 5）、`NOTE_BATCH_CHARS_MAX` 由 60000 提至 80000、`AiBudgets.OVERHEAD_TOKENS` 扩至 3000，`explain_note_batch.txt` 增补 `chapters[]` 说明并去除减量字样，`NoteRunner` 与补跑逻辑接入 `AiPauseController` 暂停信号，`NOTE_VERSION` 维持不变。

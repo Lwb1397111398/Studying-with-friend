@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,14 +25,18 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -46,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -71,11 +77,18 @@ import com.studyfriend.app.data.db.BookEntity
 import com.studyfriend.app.data.db.BookProgress
 import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.db.VisionProgress
+import com.studyfriend.app.data.study.BookAnalysisBadge
+import com.studyfriend.app.data.study.BookAnalysisState
+import com.studyfriend.app.data.study.BookAnalysisSummary
+import com.studyfriend.app.data.study.computeShelfAnalysisStatus
 import com.studyfriend.app.data.vision.VisionScheduler
+import com.studyfriend.app.ui.components.rememberNotificationPermissionRequester
 import com.studyfriend.app.ui.theme.AdaptiveDimens
 import com.studyfriend.app.ui.theme.LocalWindowWidthSizeClass
 import com.studyfriend.app.ui.theme.WindowWidthSizeClass
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 封面色板（上→下渐变）：低饱和书房色，与米白纸感主题协调；按 book.id 稳定取色，同一本书永远同色 */
 private val COVER_PALETTES = listOf(
@@ -131,6 +144,24 @@ fun ShelfScreen(
     // 视觉增强徽标（OPT-F）：后台转写进度 "视觉增强 x/y"，有队列的书才显示
     val visionProgress by repo.visionProgressFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     val visionByBook = remember(visionProgress) { visionProgress.associate { it.bookId to it } }
+    // 书架 AI 分析完成度与一键自动读书队列状态
+    val analysisRows by app.database.chapterDao().allLevel1AnalysisRowsFlow()
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val analysisByBook = remember(books, analysisRows) {
+        computeShelfAnalysisStatus(books.orEmpty(), analysisRows)
+    }
+    val analysisState by produceState<BookAnalysisState>(BookAnalysisState.Idle) {
+        app.bookAnalysisRunner.state.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val aiPaused by produceState(false) {
+        app.aiPauseController.paused.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val inFlightCount by produceState(0) {
+        app.aiPauseController.inFlightCount.collect { withContext(Dispatchers.Main) { value = it } }
+    }
+    val requestNotifyPermission = rememberNotificationPermissionRequester()
+    var showAutoReadConfirm by remember { mutableStateOf(false) }
+    var selectedAutoReadIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     // 长按菜单（v7 重命名/删除）：数据层 removeBook 已有，重命名走 bookDao.update
     var pendingDelete by remember { mutableStateOf<BookEntity?>(null) }
     var pendingRename by remember { mutableStateOf<BookEntity?>(null) }
@@ -154,12 +185,27 @@ fun ShelfScreen(
             )
             else -> BookShelf(
                 list, dueByBook, visionByBook, progressByBook,
+                analysisByBook = analysisByBook,
+                analysisState = analysisState,
+                aiPaused = aiPaused,
+                inFlightCount = inFlightCount,
                 continueBook = continueBook?.takeIf { it.status == DbValues.BOOK_READY },
                 continueChapterTitle = continueChapterTitle,
                 onContinueRead = onContinueRead,
                 onOpenBook = onOpenBook,
                 onMenu = { menuFor = it },
                 onOpenGlobalSearch = onOpenGlobalSearch,
+                onOpenAutoRead = { pending ->
+                    selectedAutoReadIds = pending.map { it.id }
+                    showAutoReadConfirm = true
+                },
+                onPauseAutoRead = { app.aiPauseController.requestPause() },
+                onStopAutoRead = { app.bookAnalysisRunner.stop() },
+                onResumeAutoRead = {
+                    requestNotifyPermission()
+                    app.bookAnalysisRunner.resumeLast()
+                },
+                onClearAutoRead = { app.bookAnalysisRunner.clearResult() },
             )
         }
 
@@ -333,6 +379,97 @@ fun ShelfScreen(
             },
         )
     }
+
+    if (showAutoReadConfirm) {
+        val pendingBooks = remember(books, analysisByBook) {
+            books.orEmpty().filter { analysisByBook[it.id]?.needsAnalysis == true }
+        }
+        AlertDialog(
+            onDismissRequest = { showAutoReadConfirm = false },
+            title = { Text("一键自动读书") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "按次计费下将自动跨章合批执行「粗读 → 讲解 → 总结 → 全书总览」，已分析章自动跳过；可在 AI 页随时点「暂停新请求」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    pendingBooks.forEach { book ->
+                        val checked = book.id in selectedAutoReadIds
+                        val summary = analysisByBook[book.id]
+                        val statusText = when {
+                            summary == null -> ""
+                            summary.badge == BookAnalysisBadge.UNANALYZED -> "未分析 · 共 ${summary.targetChapters} 章"
+                            else -> "已分析 ${summary.summarizedChapters}/${summary.targetChapters} 章"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    selectedAutoReadIds = if (checked) {
+                                        selectedAutoReadIds - book.id
+                                    } else {
+                                        selectedAutoReadIds + book.id
+                                    }
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { on ->
+                                    selectedAutoReadIds = if (on) {
+                                        (selectedAutoReadIds + book.id).distinct()
+                                    } else {
+                                        selectedAutoReadIds - book.id
+                                    }
+                                },
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "《${book.title}》",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (statusText.isNotEmpty()) {
+                                    Text(
+                                        statusText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = selectedAutoReadIds.isNotEmpty(),
+                    onClick = {
+                        val queue = pendingBooks.map { it.id }.filter { it in selectedAutoReadIds }
+                        showAutoReadConfirm = false
+                        if (queue.isNotEmpty()) {
+                            requestNotifyPermission()
+                            app.bookAnalysisRunner.startQueue(queue)
+                        }
+                    },
+                ) { Text("开始自动读书（${selectedAutoReadIds.size} 本）") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoReadConfirm = false }) { Text("取消") }
+            },
+        )
+    }
 }
 
 /** 书架主体：封面网格。Adaptive 列宽——手机竖屏约 3 列、横屏/平板更多，随宽度自适应 */
@@ -343,12 +480,21 @@ private fun BookShelf(
     dueByBook: Map<Long, Int>,
     visionByBook: Map<Long, VisionProgress>,
     progressByBook: Map<Long, BookProgress>,
+    analysisByBook: Map<Long, BookAnalysisSummary>,
+    analysisState: BookAnalysisState,
+    aiPaused: Boolean,
+    inFlightCount: Int,
     continueBook: BookEntity?,
     continueChapterTitle: String,
     onContinueRead: (Long) -> Unit,
     onOpenBook: (BookEntity) -> Unit,
     onMenu: (BookEntity) -> Unit,
     onOpenGlobalSearch: () -> Unit = {},
+    onOpenAutoRead: (List<BookEntity>) -> Unit = {},
+    onPauseAutoRead: () -> Unit = {},
+    onStopAutoRead: () -> Unit = {},
+    onResumeAutoRead: () -> Unit = {},
+    onClearAutoRead: () -> Unit = {},
 ) {
     val widthClass = LocalWindowWidthSizeClass.current
     val (minCoverWidth, hPad, colGap) = when (widthClass) {
@@ -357,6 +503,10 @@ private fun BookShelf(
         WindowWidthSizeClass.Compact -> Triple(108.dp, 20.dp, 18.dp)
     }
     val hasContinue = continueBook != null && continueChapterTitle.isNotBlank()
+    val pendingBooks = remember(books, analysisByBook) {
+        books.filter { analysisByBook[it.id]?.needsAnalysis == true }
+    }
+    val showAutoReadCard = analysisState !is BookAnalysisState.Idle || pendingBooks.isNotEmpty()
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyVerticalGrid(
@@ -413,12 +563,31 @@ private fun BookShelf(
                     }
                 }
             }
+            if (showAutoReadCard) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ShelfAutoReadCard(
+                        pendingBooks = pendingBooks,
+                        analysisState = analysisState,
+                        aiPaused = aiPaused,
+                        inFlightCount = inFlightCount,
+                        onStartAutoRead = { onOpenAutoRead(pendingBooks) },
+                        onPause = onPauseAutoRead,
+                        onStop = onStopAutoRead,
+                        onResume = onResumeAutoRead,
+                        onClear = onClearAutoRead,
+                    )
+                }
+            }
             items(books, key = { it.id }) { book ->
+                val isAnalyzing = (analysisState as? BookAnalysisState.Running)?.bookId == book.id ||
+                    (analysisState as? BookAnalysisState.Queued)?.bookId == book.id
                 BookCard(
                     book,
                     due = dueByBook[book.id] ?: 0,
                     vision = visionByBook[book.id],
                     progress = progressByBook[book.id],
+                    analysis = analysisByBook[book.id],
+                    isAnalyzing = isAnalyzing,
                     onClick = { onOpenBook(book) },
                     onLongClick = { onMenu(book) },
                 )
@@ -535,6 +704,175 @@ private fun ContinueReadingCard(
     }
 }
 
+/** 书架顶部「未分析提示 + 一键自动读书」卡片 */
+@Composable
+private fun ShelfAutoReadCard(
+    pendingBooks: List<BookEntity>,
+    analysisState: BookAnalysisState,
+    aiPaused: Boolean,
+    inFlightCount: Int,
+    onStartAutoRead: () -> Unit,
+    onPause: () -> Unit,
+    onStop: () -> Unit,
+    onResume: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        when (analysisState) {
+            is BookAnalysisState.Running -> {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            val queueLabel = if (analysisState.queueTotal > 1) {
+                                " · 第 ${analysisState.queueIndex}/${analysisState.queueTotal} 本"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                if (aiPaused) "正在等待在途收尾$queueLabel" else "自动读书中$queueLabel",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (aiPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                            )
+                            val bookPrefix = if (analysisState.bookTitle.isNotBlank()) "《${analysisState.bookTitle}》 · " else ""
+                            Text(
+                                if (aiPaused) {
+                                    "已暂停发新请求，等待当前 $inFlightCount 路输出保存…"
+                                } else {
+                                    when (analysisState.phase) {
+                                        "总览" -> "${bookPrefix}正在生成全书总览"
+                                        "讲解" -> if (analysisState.subTotal > 0) {
+                                            "${bookPrefix}跨章讲解 ${analysisState.subDone}/${analysisState.subTotal} 处"
+                                        } else {
+                                            "${bookPrefix}准备跨章讲解…"
+                                        }
+                                        else -> "${bookPrefix}${analysisState.phase} ${analysisState.doneChapters}/${analysisState.totalChapters} 章"
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!aiPaused) {
+                            TextButton(onClick = onPause) { Text("暂停") }
+                        }
+                        TextButton(onClick = onStop) { Text(if (aiPaused) "强停" else "停止") }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    val ratio = if (analysisState.subTotal > 0) {
+                        (analysisState.subDone.toFloat() / analysisState.subTotal).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    val frac = when (analysisState.phase) {
+                        "粗读" -> ratio * 0.28f
+                        "讲解" -> 0.28f + ratio * 0.40f
+                        "总结" -> 0.68f + ratio * 0.28f
+                        else -> 0.98f
+                    }
+                    LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            is BookAnalysisState.Queued -> {
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自动读书排队中", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "搭子正在忙别的 AI 任务，轮到后自动开始",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = onStop) { Text("停止") }
+                }
+            }
+
+            is BookAnalysisState.Succeeded, is BookAnalysisState.Interrupted, is BookAnalysisState.Failed -> {
+                val msg = when (analysisState) {
+                    is BookAnalysisState.Succeeded -> analysisState.message
+                    is BookAnalysisState.Interrupted -> analysisState.message
+                    is BookAnalysisState.Failed -> analysisState.message
+                    else -> ""
+                }
+                val isPaused = (analysisState as? BookAnalysisState.Interrupted)?.paused == true
+                val headline = when {
+                    analysisState is BookAnalysisState.Succeeded -> "自动读书完成"
+                    isPaused -> "自动读书已暂停"
+                    analysisState is BookAnalysisState.Interrupted -> "自动读书已中断"
+                    else -> "自动读书失败"
+                }
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            headline,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = when {
+                                analysisState is BookAnalysisState.Succeeded -> MaterialTheme.colorScheme.tertiary
+                                isPaused -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.error
+                            },
+                        )
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (analysisState is BookAnalysisState.Interrupted) {
+                        TextButton(onClick = onResume) { Text("继续") }
+                    }
+                    TextButton(onClick = onClear) { Text("知道了") }
+                }
+            }
+
+            BookAnalysisState.Idle -> {
+                val preview = pendingBooks.take(2).joinToString("、") { "《${it.title}》" } +
+                    if (pendingBooks.size > 2) " 等 ${pendingBooks.size} 本" else ""
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "还有 ${pendingBooks.size} 本书未完成分析",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            preview,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onStartAutoRead,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("一键自动读书", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** 一张书卡：实体书封面（渐变+书脊+纸页纹+厚度阴影+装饰框）+ 封面下状态行 + 阅读进度条（v7） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -543,6 +881,8 @@ private fun BookCard(
     due: Int,
     vision: VisionProgress?,
     progress: BookProgress?,
+    analysis: BookAnalysisSummary?,
+    isAnalyzing: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -705,6 +1045,13 @@ private fun BookCard(
         Box(Modifier.fillMaxWidth().height(22.dp)) {
             when {
                 !ready -> Unit
+                isAnalyzing -> Text(
+                    "AI 分析中…",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.CenterStart),
+                )
                 due > 0 -> Text(
                     "$due 章待复习",
                     fontSize = 11.sp,
@@ -714,6 +1061,25 @@ private fun BookCard(
                 )
                 vision != null && vision.done < vision.total -> Text(
                     "视觉增强 ${vision.done}/${vision.total}",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.CenterStart),
+                )
+                analysis?.badge == BookAnalysisBadge.UNANALYZED -> Text(
+                    "未分析",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.align(Alignment.CenterStart),
+                )
+                analysis?.badge == BookAnalysisBadge.PARTIAL -> Text(
+                    "已分析 ${analysis.summarizedChapters}/${analysis.targetChapters} 章",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.CenterStart),
+                )
+                analysis?.badge == BookAnalysisBadge.ANALYZED -> Text(
+                    "已分析 ✓",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.align(Alignment.CenterStart),

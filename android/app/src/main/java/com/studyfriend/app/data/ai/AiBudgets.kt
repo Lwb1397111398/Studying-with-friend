@@ -20,22 +20,38 @@ object AiBudgets {
     const val OUTPUT_TOKENS_ROUGH_MIN = 16_384
     const val OUTPUT_TOKENS_ROUGH_MAX = 32_768
 
-    // ---- 段落讲解批次化（2026-12-12 请求合并） ----
+    // ---- 粗读跨章合批 ----
+
+    /** 粗读合批章数区间：1 = 逐章（旧行为，一键回退）；上限 6 控单批段落与输出稳定性 */
+    const val ROUGH_BATCH_MIN = 1
+    const val ROUGH_BATCH_MAX = 6
+    const val ROUGH_BATCH_DEFAULT = 4
+
+    /** 单批粗读最多打包段落数与采样字符上限（严格控制在十万级上下文内） */
+    const val ROUGH_BATCH_PARAS_MAX = 180
+    const val ROUGH_BATCH_CHARS_MAX = 45_000
+
+    fun roughBatchTokens(totalParas: Int, chapterCount: Int): Int {
+        val raw = totalParas.coerceAtLeast(1) * ROUGH_READ_PER_PARA_TOKENS +
+            chapterCount.coerceAtLeast(1) * 800
+        return raw.coerceIn(OUTPUT_TOKENS_ROUGH_MIN, OUTPUT_TOKENS_ROUGH_MAX)
+    }
+
+    // ---- 段落讲解批次化（2026-12-12 请求合并 + 跨章拼批升级） ----
 
     /**
-     * 讲解批大小合法区间：1 = 关闭批次化（逐单元，旧行为，一键回退）；上限 8 由下面
-     * 的输出预算除出来——再大就撞 32768 的输出天花板，截断风险不可控。
+     * 讲解批大小合法区间：1 = 关闭批次化（逐单元，旧行为，一键回退）；上限 10。
      */
     const val NOTE_BATCH_MIN = 1
-    const val NOTE_BATCH_MAX = 8
-    const val NOTE_BATCH_DEFAULT = 3
+    const val NOTE_BATCH_MAX = 10
+    const val NOTE_BATCH_DEFAULT = 5
 
     /** 单个讲解单元的输出预算（粗估：中文 1 字 ≈ 1 token；friendly 600/900 字 + 要点/自测/类比） */
     private const val NOTE_UNIT_TOKENS_STANDARD = 1_500
     private const val NOTE_UNIT_TOKENS_DEEP = 2_000
 
     /** 批级结构开销（标签包裹）与推理模型思考 token 余量 */
-    private const val NOTE_BATCH_OVERHEAD_TOKENS = 2_000
+    private const val NOTE_BATCH_OVERHEAD_TOKENS = 3_000
 
     /**
      * 讲解批调用的输出预算：批大小 × 单元预算 + 批开销，钳在 [单单元预算, 32768]。
@@ -44,6 +60,21 @@ object AiBudgets {
     fun noteBatchTokens(batchSize: Int, detailLevel: String): Int {
         val perUnit = if (detailLevel == "深入") NOTE_UNIT_TOKENS_DEEP else NOTE_UNIT_TOKENS_STANDARD
         val raw = batchSize.coerceAtLeast(1) * perUnit + NOTE_BATCH_OVERHEAD_TOKENS
+        return raw.coerceIn(OUTPUT_TOKENS_PLANNER, OUTPUT_TOKENS_ROUGH_MAX)
+    }
+
+    // ---- 章末总结跨章合批 ----
+
+    /** 章末总结合批章数区间：1 = 逐章（旧行为，一键回退）；上限 6 */
+    const val SUMMARY_BATCH_MIN = 1
+    const val SUMMARY_BATCH_MAX = 6
+    const val SUMMARY_BATCH_DEFAULT = 4
+
+    /** 单批总结合计输入字符硬上限（≤ 10 万字符 ≈ 7~11 万 token，含系统提示词/思考/输出严控 < 20 万 token） */
+    const val SUMMARY_BATCH_CHARS_MAX = INPUT_CHARS_MAX
+
+    fun summaryBatchTokens(batchSize: Int): Int {
+        val raw = batchSize.coerceAtLeast(1) * 4_000 + 6_000
         return raw.coerceIn(OUTPUT_TOKENS_PLANNER, OUTPUT_TOKENS_ROUGH_MAX)
     }
 

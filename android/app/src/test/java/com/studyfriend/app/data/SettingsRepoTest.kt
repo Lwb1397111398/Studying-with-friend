@@ -479,6 +479,34 @@ class SettingsRepoTest {
         }
     }
 
+    @Test
+    fun roughAndSummaryBatch_defaultsSaveAndRejectOutOfRange() = runBlocking {
+        val database = db()
+        val repo = SettingsRepository(database, FakeSecretStore())
+        try {
+            assertEquals(com.studyfriend.app.data.ai.AiBudgets.ROUGH_BATCH_DEFAULT, repo.aiRoughBatch())
+            assertEquals(com.studyfriend.app.data.ai.AiBudgets.SUMMARY_BATCH_DEFAULT, repo.aiSummaryBatch())
+            assertEquals(com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_DEFAULT, repo.aiNoteBatch())
+
+            repo.saveAiRoughBatch(2)
+            repo.saveAiSummaryBatch(6)
+            repo.saveAiNoteBatch(10)
+            assertEquals(2, repo.aiRoughBatch())
+            assertEquals(6, repo.aiSummaryBatch())
+            assertEquals(10, repo.aiNoteBatch())
+
+            // 越界值不覆盖合法配置
+            repo.saveAiRoughBatch(99)
+            repo.saveAiSummaryBatch(0)
+            repo.saveAiNoteBatch(0)
+            assertEquals(2, repo.aiRoughBatch())
+            assertEquals(6, repo.aiSummaryBatch())
+            assertEquals(10, repo.aiNoteBatch())
+        } finally {
+            database.close()
+        }
+    }
+
     private companion object {
         const val DEFAULT_VISION_NAME = "LongCat-2.5-Preview"
     }

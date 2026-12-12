@@ -169,7 +169,12 @@ fun ChapterListScreen(
                     state = analysisState,
                     thisBookId = bookId,
                     onStart = { showAnalysisConfirm = true },
+                    onPause = { app.aiPauseController.requestPause() },
                     onStop = { app.bookAnalysisRunner.stop() },
+                    onResume = {
+                        requestNotifyPermission()
+                        app.bookAnalysisRunner.resumeLast()
+                    },
                     onClear = { app.bookAnalysisRunner.clearResult() },
                 )
             }
@@ -346,7 +351,9 @@ private fun BookAnalysisCard(
     state: BookAnalysisState,
     thisBookId: Long,
     onStart: () -> Unit,
+    onPause: () -> Unit,
     onStop: () -> Unit,
+    onResume: () -> Unit,
     onClear: () -> Unit,
 ) {
     Surface(
@@ -361,23 +368,26 @@ private fun BookAnalysisCard(
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
+                            val queueLabel = if (state.queueTotal > 1) {
+                                "（自动读书 ${state.queueIndex}/${state.queueTotal} 本）"
+                            } else {
+                                ""
+                            }
                             Text(
-                                "AI 一键分析中",
+                                "AI 一键分析中$queueLabel",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                if (state.phase == "总览") {
-                                    // 收尾总览阶段：doneChapters 已= 总章数，「第 N+1 章」口径不适用
-                                    "正在生成全书总览（要点、导图、主线一次带走）"
-                                } else if (state.activeChapters > 1) {
-                                    // 并行（2026-12-11）：多章同时在跑，单章明细会乱跳 —— 只报总进度
-                                    "并行分析 ${state.activeChapters} 章 · 已完成 " +
-                                        "${state.doneChapters}/${state.totalChapters} 章"
-                                } else if (state.subTotal > 0) {
-                                    "第 ${state.doneChapters + 1}/${state.totalChapters} 章「${state.chapterTitle}」 · ${state.phase} ${state.subDone}/${state.subTotal}"
-                                } else {
-                                    "第 ${state.doneChapters + 1}/${state.totalChapters} 章「${state.chapterTitle}」 · ${state.phase}"
+                                when (state.phase) {
+                                    "总览" -> "正在生成全书总览（要点、导图、主线一次带走）"
+                                    "讲解" -> if (state.subTotal > 0) {
+                                        "阶段 2/4 跨章讲解 · ${state.subDone}/${state.subTotal} 处（${state.chapterTitle}）"
+                                    } else {
+                                        "阶段 2/4 跨章讲解中…"
+                                    }
+                                    "总结" -> "阶段 3/4 跨章总结 · ${state.doneChapters}/${state.totalChapters} 章（${state.chapterTitle}）"
+                                    else -> "阶段 1/4 跨章粗读 · ${state.doneChapters}/${state.totalChapters} 章（${state.chapterTitle}）"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -386,27 +396,35 @@ private fun BookAnalysisCard(
                             )
                         }
                         Text(
+                            "暂停",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onPause)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                        Text(
                             "停止",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable(onClick = onStop)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    // 章内子进度折算成章内小数，进度条平滑推进；并行时只按完成章数推进
-                    // （单章子进度不能代表并行整体，会来回跳）
-                    val frac = if (state.totalChapters > 0) {
-                        val sub = if (state.activeChapters <= 1 && state.subTotal > 0) {
-                            state.subDone.toFloat() / state.subTotal
-                        } else {
-                            0f
-                        }
-                        (state.doneChapters + sub) / state.totalChapters
+                    val phaseRatio = if (state.subTotal > 0) {
+                        (state.subDone.toFloat() / state.subTotal).coerceIn(0f, 1f)
                     } else {
                         0f
+                    }
+                    val frac = when (state.phase) {
+                        "粗读" -> phaseRatio * 0.28f
+                        "讲解" -> 0.28f + phaseRatio * 0.40f
+                        "总结" -> 0.68f + phaseRatio * 0.28f
+                        else -> 0.98f
                     }
                     LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
                 }
@@ -439,6 +457,7 @@ private fun BookAnalysisCard(
 
             state is BookAnalysisState.Running || state is BookAnalysisState.Queued -> {
                 // 其他书在跑：全局单例被占，不给启动（启动会替换掉那本书的任务）
+                val runningBook = (state as? BookAnalysisState.Running)?.bookTitle.orEmpty()
                 Row(
                     Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -446,7 +465,8 @@ private fun BookAnalysisCard(
                     Column(Modifier.weight(1f)) {
                         Text("AI 一键分析全书", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "另一本书正在分析中，等它跑完再来",
+                            if (runningBook.isNotBlank()) "《$runningBook》正在分析中，等它跑完再来"
+                            else "另一本书正在分析中，等它跑完再来",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -463,15 +483,17 @@ private fun BookAnalysisCard(
                     is BookAnalysisState.Failed -> state.message
                     else -> ""
                 }
-                val headline = when (state) {
-                    is BookAnalysisState.Succeeded -> "分析完成"
-                    is BookAnalysisState.Interrupted -> "分析中断"
+                val isPaused = (state as? BookAnalysisState.Interrupted)?.paused == true
+                val headline = when {
+                    state is BookAnalysisState.Succeeded -> "分析完成"
+                    isPaused -> "分析已暂停"
+                    state is BookAnalysisState.Interrupted -> "分析中断"
                     else -> "分析失败"
                 }
-                val tone = if (state is BookAnalysisState.Succeeded) {
-                    MaterialTheme.colorScheme.tertiary
-                } else {
-                    MaterialTheme.colorScheme.error
+                val tone = when {
+                    state is BookAnalysisState.Succeeded -> MaterialTheme.colorScheme.tertiary
+                    isPaused -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.error
                 }
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -483,6 +505,17 @@ private fun BookAnalysisCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                        if (state is BookAnalysisState.Interrupted) {
+                            Text(
+                                "继续",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(onClick = onResume)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
                         Text(
                             "知道了",
                             style = MaterialTheme.typography.labelMedium,
@@ -490,7 +523,7 @@ private fun BookAnalysisCard(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable(onClick = onClear)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
                         )
                     }
                 }
@@ -511,7 +544,7 @@ private fun BookAnalysisCard(
                             color = MaterialTheme.colorScheme.primary,
                         )
                         Text(
-                            "跳过开篇、目录、参考文献，从第一章开始逐章粗读、讲解并总结，最后生成全书总览",
+                            "跳过开篇、目录、参考文献，全书跨章合批完成粗读、讲解、总结与全书总览",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

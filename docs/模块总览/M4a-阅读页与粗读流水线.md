@@ -13,7 +13,7 @@
 | 全书搜索（v7） | `SearchScreen.kt`：输入防抖 300ms → `paragraphDao.searchInBook(bookId, escapeLikePattern(q), limit=200)`（LIKE 含匹配 + %/_/\ 转义 ESCAPE '\'，join chapters 按章序段序排列）；结果行 = 章名 + 命中片段（首个命中位前后各 24 字，片段内全部命中词 primaryContainer 染色，snippet 内部函数）；点结果 → `Routes.read(chapterId, paraId=paraId)` 跳阅读页（scrollParaId 锚滚动，优先级最高）；入口在章目录页顶栏。宽屏下内容居中并限宽 `AdaptiveDimens.MaxContentWidth`（`720.dp`）。 |
 | 阅读位置记忆（v7） | 进章即 `bookDao.markReading`（books.lastReadChapterId/lastReadAt——书架继续读+排序）；滚动停止（snapshotFlow isScrollInProgress filter !it）经 itemKey "p{id}" 反查可视首段的段 idx → `chapterDao.updateLastReadPara` 写库（appScope 退页不取消）；重进恢复优先级：搜索 paraId > 节锚 highlight > lastReadParaIdx（scrollToItem 静默失败可接受）；图行/要点卡不是位置锚自动跳过 |
 | 阅读页（第 2 期重构 + 平板分栏） | 顶栏章标题+返回+目录按钮+上/下章+Aa 字号按钮；**`ReadViewModel.kt` 状态与业务编排下沉**：统一持有 Room 流（章/段/图/讲解/总结/批注/书签/总览目录）、阅读设置、AI Runner 启停、TTS 播放器生命周期、`ReadCompanionPane`（`None`/`Toc`/`QuickQa`/`ReNote`）；**宽屏 `Expanded（≥840dp）` 平板分栏对照**：正文区每行包裹 `ReadableWidthBox(700dp)` 居中阅读限宽（`turnPage` 估算折行宽取 `minOf(contentWidthPx, maxReadWidthPx)` 保持翻页落点准确），右侧弹出 `380.dp` 伴读分栏（`testTag="read_companion_pane"`）内嵌 `ReadTocSheetContent(isSidePanel=true)` / `QuickQaContent` / `ReNoteContent` 与正文同屏对照，支持标题栏直切目录或关闭；**窄屏 `<840dp`**：保持原有 `ModalBottomSheet` 抽屉与问答弹层交互不变。 |
-| AI 一键分析全书（阅读体验轮 2026-11-21；**总结+总览并入 2026-11-28**） | BookAnalysisRunner（data/study，全局单例走 StudyApp.bookAnalysisRunner，AiGate 互斥）：按 BookAnalysisScope.plan 挑正文章——正文起点=第一个「第X章/节/篇/回/讲/部分、Chapter N、专题N、单元N、第N课」格式的章，起点前（封面/开篇/序言/目录）全跳过；全程再剔「目录/参考文献/参考书目/附录/索引/后记/致谢/年表/凡例…」命中章；无正文章格式书从 0 起全分析不误杀。**章级并行**（2026-12-11：章与章互不依赖，按设置页「AI 最大并发」同时跑 N 章，与章内单元级并发共用同一许可池；调成 1 即旧的全串联）逐章「粗读→讲解→**总结**」（章内顺序不变）复用 RoughReadPlanner/NotePlanner/SummaryPlanner（不经过各单章 Runner，状态不打架）：无正文假章 PlannerException 跳过不中断；块/单元/总结中断即整书 Interrupted（已完成章落库保留）；MissingKeyException 直上抛映射 Failed(keyIssue)。**收尾生成全书总览**（OverviewPlanner，best-effort：PlannerException/网络失败只写进结果行不推翻整书成果）。**续跑=重跑即续跑，四层缓存全命中零 API**：已标章空转保护、已有讲解缓存判定、已有当前版本总结资产跳过（chapterAssetDao.byChapter + isCurrentSummary + summaryMd 非空）、总览已是 overview-v1 跳过。入口=章目录页顶部「AI 一键分析全书」卡（BookAnalysisCard）：空闲→确认弹窗（报分析 N 章/跳过清单）→启动；运行中=进度条（章内子进度折算小数平滑推进；phase=总览时显示「正在生成全书总览」）+停止；结束=结果行+「知道了」清态。运行中其他书只显示忙碌不给启动（全局单例 start 是替换语义防误杀）；单章 MiniPill 粗读按钮同步禁用（排队 10 分钟必超时） |
+| AI 一键分析全书（2026-11-21 → **2026-12-12 四阶段跨章合批 + 自动读书队列 + 优雅暂停**） | `BookAnalysisRunner`（`data/study`，全局单例走 `StudyApp.bookAnalysisRunner`，`AiGate` 互斥）：按 `BookAnalysisScope.plan` 挑正文章（忽略封面/序言/目录/参考文献/附录等）；支持单本 `start(bookId)` 与**多书自动读书队列 `startQueue(bookIds)` / 断点 `resumeLast()`**。每本书严格串行跑**四个阶段**：① **粗读合批**（`RoughReadBatchPlanner` 按 `ai_rough_batch` 1..6 默认 4、≤180 段、≤45K 字把单块待标章包成 `<章节 id="N">`，单章多块或含部分断点退回 `RoughReadPlanner`）→ ② **讲解跨章拼批**（`NotePlanner.runBook` 按 `note_batch_size` 1..10 默认 5 与 80K 字上限把同批跨章单元组合成 `{"chapters":[...]}`，部分成功即落库、缺单元退回单单元补跑）→ ③ **总结跨章合批**（`SummaryBatchPlanner` 按 `ai_summary_batch` 1..6 默认 4 与 120K 字上限连续汇总多章为 `<章节 id="N">` 并严格隔离各章导图/自测/段号，缺章退回单章补跑）→ ④ **全书总览**（`OverviewPlanner` 经共享 `AiConcurrency` 收尾）。**任意阶段批大小调为 `1` 即完整退回逐章/逐单元模式**，四层既有缓存（`gist`/`NOTE_VERSION`/`SUMMARY_VERSION`/`OverviewCodec.VERSION`）全保留不作废，重跑即续跑零重烧；接入 `AiPauseController` 后点暂停立即停发新批、等在途流式收尾落库后再进 `Interrupted(paused = true)` 并支持一键恢复。`ChapterListScreen` 顶部 `BookAnalysisCard` 实时展示队列位置 `[qi/N]`、当前阶段 `1/4..4/4`、暂停/停止/继续按钮。 |
 | **后台保活长任务（第 4 期）** | `AiTaskRunner`、`BookAnalysisRunner` 与 `ChapterAnalysisRunner` 通过构造注入的 `LongTaskCoordinator` 启动 `LongTaskForegroundService`（`dataSync` 前台服务 + `PARTIAL_WAKE_LOCK`），按任务标题、已完成章数与阶段实时刷新通知栏进度，支持点通知栏「停止」动作直接中断后台 AI 流水线，并在任务完成或触发 Android 14+ `dataSync` 系统 `onTimeout` 限制时释放电源锁与送达收口通知；`ChapterListScreen` 启动一键分析全书前引导请求 `POST_NOTIFICATIONS` 通知权限，且允许拒授后继续运行。 |
 | 正文听书（第 4 期升级为应用级锁屏连播） | `ReadViewModel` 与 `ReadScreen` 将播放器生命周期上移至 `StudyApp.ttsController`（`TtsPlaybackController`），离开阅读页不再强制掐断朗读；工具行「朗读」与划词浮条「朗读」经 `startTtsFrom` 收集 `ROLE_BODY` 段调用 `app.ttsController.playChapterFrom(...)` 触发 `TtsPlaybackService`（`mediaPlayback` 前台服务 + `MediaSessionCompat`）；章尾播完由控制器通过 `RoomChapterSourceLoader` 载入下一章正文章节（过滤目录/脚注段）并经 `autoChapterSwitch` 通知阅读页调用 `onOpenChapter(nextCid, -1L)` 联动切换，若正在播放的章节非当前浏览页则在悬浮条顶部附加 `正在朗读：{章名} · ` 提示。 |
 | 目录+书签抽屉（v7） | 顶栏目录按钮 → ReadTocSheet（ModalBottomSheet，window 级弹层挂 Column 内使书签操作函数同作用域）：上半=全书章列表（byBookFlow level=1，当前章高亮，点击跳章）；下半=书签区（「加书签」= 取当前可视首段（itemKey 反查）作锚落 bookmarks 表（preview 取段前 40 字）；书签列表 = 章名+段摘+删除（byBookWithChapterFlow 自动刷新）；点书签 → 查 byChapterAndIdx 拿 paraId，同章本地 scrollToItem、跨章 `Routes.read(chapterId, paraId)` 导航） |
@@ -37,10 +37,11 @@
 ## 入口文件
 
 ```
-android/app/src/main/java/com/studyfriend/app/data/study/AiTaskRunner.kt     AiTaskRunner 基类（接入 LongTaskCoordinator 前台保活）
-android/app/src/main/java/com/studyfriend/app/data/study/BookAnalysisRunner.kt 全书一键分析流水线（接入 dataSync 保活与通知取消）
-android/app/src/main/java/com/studyfriend/app/data/study/ChapterAnalysisRunner.kt 单章一章到底流水线（接入 dataSync 保活）
-android/app/src/main/java/com/studyfriend/app/ui/screens/ChapterListScreen.kt 章目录页（P5 章节树+搜索入口+全书一键分析与通知权限引导）
+android/app/src/main/java/com/studyfriend/app/data/study/AiTaskRunner.kt     AiTaskRunner 基类（接入 LongTaskCoordinator 保活 + AiPauseController 暂停/stopIfActive）
+android/app/src/main/java/com/studyfriend/app/data/study/BookAnalysisRunner.kt 四阶段跨章全书分析 + 多书自动读书队列 startQueue/resumeLast
+android/app/src/main/java/com/studyfriend/app/data/study/ChapterAnalysisRunner.kt 单章一章到底流水线（接入 dataSync 保活与优雅暂停）
+android/app/src/main/java/com/studyfriend/app/data/study/PlannerBackoff.kt   可被熔断与暂停信号提前唤醒的退避等待
+android/app/src/main/java/com/studyfriend/app/ui/screens/ChapterListScreen.kt 章目录页（P5 章节树+搜索入口+四阶段全书分析卡+暂停/继续与通知权限引导）
 android/app/src/main/java/com/studyfriend/app/ui/screens/ReadScreen.kt        阅读页 UI（沉浸/划词/伴读分栏渲染/翻页估算/位置恢复/应用级听书与跨章跟随/存疑集中解答弹窗）
 android/app/src/main/java/com/studyfriend/app/ui/screens/ReadViewModel.kt     阅读页 ViewModel（Room 流编排/CompanionPane 状态/委托应用级 TtsPlaybackController/存疑销账/写库与 AI 调度）
 android/app/src/main/java/com/studyfriend/app/ui/screens/ReadMemos.kt         划词记一笔弹窗（批注与存疑均支持填写具体疑问，展示 AI 解答与销账状态）
@@ -53,8 +54,10 @@ android/app/src/main/java/com/studyfriend/app/data/study/DoubtBatchAssistant.kt 
 android/app/src/main/java/com/studyfriend/app/data/study/LegalIndex.kt        法条引用继承与判例案号索引器
 android/app/src/main/java/com/studyfriend/app/data/study/SearchFtsIndexer.kt  全要素 FTS4 索引与查询器
 android/app/src/main/java/com/studyfriend/app/data/study/TermComparison.kt    跨书同词对照聚合
-android/app/src/main/java/com/studyfriend/app/data/study/RoughReadPlanner.kt  粗读流水线（按 books.subject 路由法学/社科/理工模板）
+android/app/src/main/java/com/studyfriend/app/data/study/RoughReadPlanner.kt  粗读流水线（按 books.subject 路由模板 + applyDecisions 导出供合批复用）
+android/app/src/main/java/com/studyfriend/app/data/study/RoughReadBatch.kt    跨章粗读合批规划与 `<章节 id="N">` 解析器
 android/app/src/main/assets/prompts/rough_read.txt
+android/app/src/main/assets/prompts/rough_read_batch.txt
 android/app/src/main/assets/prompts/rough_read_humanities.txt
 android/app/src/main/assets/prompts/rough_read_stem.txt
 android/app/src/main/assets/prompts/quick_qa.txt
@@ -69,11 +72,13 @@ android/app/src/main/assets/prompts/quick_qa_stem.txt
 ```
 data/study/RoughReadModels.kt   RoughReadPlan/PlanEntry/MergedOverview、LenientIntSerializer、PlanParser、MissingKeyException
 data/study/RoughReadChunks.kt   确定性分块（8000 字 + 40 段双上限）
-data/study/RoughReadPlanner.kt  流水线 run(force/mergeOnly)：逐块+落库+归并降级+空转保护；ChatJsonFn 注入点
-data/study/RoughReadRunner.kt   全局单例：唯一 Job、五态 StateFlow、start/stop/mergeOnly、keyIssue/degraded 结构化
+data/study/RoughReadPlanner.kt  流水线 run(force/mergeOnly)：逐块+落库+归并降级+空转保护+pause 接入
+data/study/RoughReadBatch.kt    跨章粗读合批：batchRoughChapters（≤180 段/≤45K 字）+ RoughReadBatchParser + RoughReadBatchPlanner
+data/study/RoughReadRunner.kt   全局单例：唯一 Job、五态 StateFlow、start/stop/mergeOnly、pauseController 续跑登记
 data/study/KeyTermsCodec.kt     要点编解码（term+plain ListSerializer）
 data/ai/PromptLoader.kt         assets prompt 加载（内存缓存）
 assets/prompts/rough_read.txt   粗读 prompt（三占位符 + JSON 规格 + 宁少勿多）
+assets/prompts/rough_read_batch.txt 跨章粗读合批包装 prompt（`<章节 id="N">` 分块规范）
 assets/prompts/rough_read_merge.txt  归并 prompt
 ui/screens/ChapterListScreen.kt 章目录页（P5 章节树：buildChapterTree 挂接+flattenTree 拍平+校准徽标+SectionRow 目录锚；行尾操作按数据推导）
 ui/screens/ChapterTree.kt       P5 树纯函数：ChapterNode/TreeItem、buildChapterTree（onFallback 注入日志）、flattenTree、normalizeHighlight、findHighlightIndex
@@ -99,6 +104,9 @@ test/.../MigrationTest.kt          6 例（含 6→7 位置记忆列+新表）
 test/.../RoughReadChunksTest.kt    5 例
 test/.../PlanParserTest.kt         14 例（含 LenientInt null→-1 专测）
 test/.../RoughReadPlannerTest.kt   14 例（Robolectric+真内存库+FakeChat 按 deserializer 分流）
+test/.../RoughReadBatchTest.kt     跨章粗读合批分批、解析落库与退回单章测试
+test/.../BookAnalysisRunnerTest.kt 锁批大小为 1 的既有回归断言
+test/.../BookAnalysisBatchTest.kt  默认四阶段跨章合批、多书队列 skips 与优雅暂停断点续跑端到端测试
 test/.../RoughReadRunnerTest.kt    1 例（start A→start B 互斥，挂起门控）
 test/.../ChapterAnalysisRunnerTest.kt 5 例（三件套串行落库/重跑零调用/粗读中断/无 Key/空章尽力而为）
 test/.../M4aUiSmokeTest.kt         4 例（Compose 冒烟）
@@ -159,4 +167,4 @@ test/.../FingerTraceGateTest.kt    8 例（指读闸门：点按低于阈值不�
 
 ## 最后更新
 
-2026-12-11 · **渠道熔断接入粗读**：块级重试改走 `AiException.retryable`（402/429-quota 直断），退避可被 `AiChannelBreaker` 提前唤醒，熔断后不再领新块；归并步骤熔断时直接进降级（保留旧 gist 与块成果）。同日更早：第 4 期后台保活与跨页听书接线——`AiTaskRunner`/`BookAnalysisRunner`/`ChapterAnalysisRunner`/`ChapterListScreen` 接入 `dataSync` 前台服务保活；`ReadScreen`/`ReadViewModel` 委托 `StudyApp.ttsController` 实现离页不停播、跨章标牌与章尾自动连播下一章。
+2026-12-12 · `BookAnalysisRunner` 重构为四阶段跨章合批管线（跨章粗读 `RoughReadBatchPlanner` → 跨章讲解 `NotePlanner.runBook` → 跨章总结 `SummaryBatchPlanner` → 全书总览 `OverviewPlanner`），新增多书自动读书队列 `startQueue(bookIds)` / `resumeLast()` 与 `AiPauseController` 优雅暂停续跑；`ChapterListScreen`（`BookAnalysisCard`）与 `PlannerBackoff`、`ChapterAnalysisRunner`、`AiTaskRunner` 同步接入四阶段进度与暂停信号，四层既有资产版本号保持不变。

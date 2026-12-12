@@ -26,24 +26,36 @@ import kotlinx.coroutines.sync.Semaphore
 class AiConcurrency(
     val max: Int,
     val breaker: AiChannelBreaker = AiChannelBreaker(),
+    val pause: AiPauseController? = null,
 ) {
 
     private val permits = Semaphore(max.coerceIn(MIN, MAX))
 
+    /** 熔断或用户暂停均表示应立刻停止领新任务/补跑 */
+    val isStopping: Boolean
+        get() = breaker.isBlocked || pause?.isPaused == true
+
     /**
      * 在许可内执行一次 AI 调用；拿到许可前挂起排队，取消安全（不会漏还许可）。
-     * - 已熔断：连队都不排，直接抛（继续排队只是让老板多等 10 分钟才看到失败）
-     * - 排队期间被熔断：拿到许可后立刻放出，不白打这一次请求
-     * - 失败上报给共享熔断器：一个 lane 撞墙，其他 lane 在退避等待中会被同步唤醒
+     * - 已暂停 / 已熔断：连队都不排，直接抛（不取消已经在途的兄弟协程）
+     * - 排队期间被暂停 / 熔断：拿到许可后立刻放出，不白打这一次请求
+     * - 失败上报给共享熔断器：[AiPausedException] 不走 AiException 分支，不误触发熔断
      */
     suspend fun <T> withSlot(block: suspend () -> T): T {
+        pause?.throwIfPaused()
         breaker.throwIfBlocked()
         permits.acquire()
         try {
+            pause?.throwIfPaused()
             breaker.throwIfBlocked()
-            val result = block()
-            breaker.onSuccess()
-            return result
+            pause?.enterInFlight()
+            try {
+                val result = block()
+                breaker.onSuccess()
+                return result
+            } finally {
+                pause?.exitInFlight()
+            }
         } catch (e: AiException) {
             breaker.report(e)
             throw e

@@ -5,10 +5,11 @@ import android.util.Log
 import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
+import com.studyfriend.app.data.ai.AiBudgets
 import com.studyfriend.app.data.ai.AiClient
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiMessage
-import com.studyfriend.app.data.ai.AiBudgets
+import com.studyfriend.app.data.ai.AiPausedException
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.PromptLoader
 import com.studyfriend.app.data.db.ChapterAssetEntity
@@ -55,61 +56,32 @@ class SummaryPlanner(
     private val gate: AiConcurrency? = null,
 ) {
 
+    internal data class PreparedSummary(
+        val chapter: ChapterEntity,
+        val pack: SummaryUserPack,
+        val hasLearner: Boolean,
+        val bookSubject: String,
+    )
+
     suspend fun run(
         chapterId: Long,
         onDelta: (String) -> Unit = {},
     ): SummaryOutcome = withContext(Dispatchers.IO) {
-        val chapter = db.chapterDao().byIdOnce(chapterId) ?: throw PlannerException("章节不存在")
+        val prepared = prepareChapter(chapterId, includePrevChapters = true)
         // 主力角色档案（2026-11-15 多模型轮）：总结出题质量要求高，固定走主力
         val llm = settings.resolveLlm(LlmRole.MAIN)
             ?: throw MissingKeyException("API Key 已失效或未保存，请先到设置页填写")
         // 并发闸：全书分析由外层传入共享池，单章路径按设置现建——总结也是「在途请求」之一
         val aiGate = gate ?: AiConcurrency(settings.aiMaxConcurrency())
-        // OPT-C C4：TOC 段不进总结包（章节要点/讲解卡/题目都不含目录条目）
-        // OPT-E：脚注段同样跳过（页面引注不属于章节正文）
-        // KIT：图描述行跳过（〔图：…〕是给读者翻图的提示，不是正文）
-        val paragraphs = db.paragraphDao().byChapter(chapterId).filter {
-            it.role != DbValues.ROLE_TOC && it.role != DbValues.ROLE_FOOTNOTE &&
-                it.role != DbValues.ROLE_FIGURE
-        }
-        if (paragraphs.isEmpty()) {
-            throw PlannerException("本章是目录或无正文内容，无需总结")
-        }
-        if (paragraphs.none { it.aiAction != "NONE" }) {
-            throw PlannerException("本章还没有粗读标注，请先完成粗读")
-        }
-        val bookSubject = db.studyLoopDao().bookSubject(chapter.bookId) ?: DbValues.SUBJECT_LAW
-        val systemPrompt = PromptLoader.load(context, PROMPT_SUMMARY, bookSubject)
-
-        // 讲解卡按锚段归位：note 只挂锚段条目（M5 §2.1）
-        val notes = db.paraNoteDao().byChapterOnce(chapterId)
-            .filter { NotePlanner.isCurrentNote(it.promptVersion) && it.friendly.isNotBlank() }
-        val noteByAnchorIdx = HashMap<Int, ParaNoteEntity>()
-        for (unit in enumerateUnits(paragraphs)) {
-            val paraIds = ParaIdsCodec.encode(unit.members.map { it.id })
-            notes.firstOrNull { it.paraIds == paraIds }?.let { noteByAnchorIdx[unit.anchor.idx] = it }
-        }
-        val terms = KeyTermsCodec.decode(chapter.keyTermsJson).map { it.term }
-
-        // 批D学情：错题（最新 5，含作答）+ 随手问（最新 5）+ 读者批注（最新 5）——总结讲
-        // 「这一章」时知道读者哪里卡过。全空 = 无学情，版本号不变零重生成
-        val wrong = db.quizAttemptDao().wrongLatestByChapter(chapterId, LEARNER_WRONG_MAX)
-        val qas = db.qaHistoryDao().latestByChapter(chapterId, LEARNER_QA_MAX)
-        val memos = db.paraMemoDao().byChapterOnce(chapterId).takeLast(LEARNER_MEMO_MAX)
-        val learner = buildLearnerContext(wrong, qas, memos)
-        val prevChapters = db.studyLoopDao().prevChapterGists(chapter.bookId, chapter.idx)
-            .takeLast(12).map { it.title to it.gist }
+        val systemPrompt = PromptLoader.load(context, PROMPT_SUMMARY, prepared.bookSubject)
 
         var retried = false
         var lastRaw: String? = null
         var bundle: SummaryBundle? = null
-        // P1-③ 引用溯源：allowedParaIdx = 进 prompt 的段落 idx 白名单（输出标记超名单的落库前剔除）
-        val pack = buildSummaryUserJson(
-            chapter.title, chapter.gist, terms, paragraphs, noteByAnchorIdx, learner, prevChapters,
-        )
         for (attempt in 1..PARSE_ATTEMPTS) {
             coroutineContext.ensureActive()
-            val userJson = pack.json +
+            aiGate.pause?.throwIfPaused()
+            val userJson = prepared.pack.json +
                 if (attempt > 1) "\n\n上次输出不符合五标签格式，请严格按标签格式重新输出全部五段" else ""
             // 累计 partial 直通 UI（重试时归零重算），Streaming 视图据此增量渲染；
             // 按 STREAM_FLUSH_MS 节流发射，成功/失败态紧随其后无需尾部补刷
@@ -117,7 +89,7 @@ class SummaryPlanner(
             var lastFlush = 0L
             // 许可只包住这一次请求（含解析失败重试的单次调用），落库与解析不占名额
             val got = aiGate.withSlot {
-                chatTextFn(summaryRequest(llm, systemPrompt, userJson)) { delta ->
+                chatTextFn(summaryRequest(llm, systemPrompt, userJson, aiGate)) { delta ->
                     raw.append(delta)
                     val now = System.currentTimeMillis()
                     if (now - lastFlush >= STREAM_FLUSH_MS) {
@@ -137,13 +109,68 @@ class SummaryPlanner(
             Log.w(TAG, "总结包解析失败 raw 快照: ${lastRaw?.take(2000)}")
             throw PlannerException("总结包解析失败，请重试")
         }
-        // P1-③ 引用溯源软校验：白名单外标记剔除（引用是增益不是硬要求，剔除不重试零烧钱）。
-        // 三个 markdown 字段防御性全剔——prompt 只要求 总结/串联 标，模型自作主张标到别处也不展示
-        val allow = pack.allowedParaIdx
 
-        // 落库三连写包单事务：清旧作答、upsert 资产、排期种子要么全成要么全无——
-        // 写库窗口内取消/异常整体回滚，不会出现"作答被清而资产旧"或"资产新而种子缺"
         val outcome = SummaryOutcome(result.questions.size, retried)
+        persistSummary(prepared, result, llm.model)
+        outcome
+    }
+
+    internal suspend fun prepareChapter(
+        chapterId: Long,
+        includePrevChapters: Boolean = true,
+    ): PreparedSummary = withContext(Dispatchers.IO) {
+        val chapter = db.chapterDao().byIdOnce(chapterId) ?: throw PlannerException("章节不存在")
+        // OPT-C C4：TOC 段不进总结包（章节要点/讲解卡/题目都不含目录条目）
+        // OPT-E：脚注段同样跳过（页面引注不属于章节正文）
+        // KIT：图描述行跳过（〔图：…〕是给读者翻图的提示，不是正文）
+        val paragraphs = db.paragraphDao().byChapter(chapterId).filter {
+            it.role != DbValues.ROLE_TOC && it.role != DbValues.ROLE_FOOTNOTE &&
+                it.role != DbValues.ROLE_FIGURE
+        }
+        if (paragraphs.isEmpty()) {
+            throw PlannerException("本章是目录或无正文内容，无需总结")
+        }
+        if (paragraphs.none { it.aiAction != "NONE" }) {
+            throw PlannerException("本章还没有粗读标注，请先完成粗读")
+        }
+        val bookSubject = db.studyLoopDao().bookSubject(chapter.bookId) ?: DbValues.SUBJECT_LAW
+
+        // 讲解卡按锚段归位：note 只挂锚段条目（M5 §2.1）
+        val notes = db.paraNoteDao().byChapterOnce(chapterId)
+            .filter { NotePlanner.isCurrentNote(it.promptVersion) && it.friendly.isNotBlank() }
+        val noteByAnchorIdx = HashMap<Int, ParaNoteEntity>()
+        for (unit in enumerateUnits(paragraphs)) {
+            val paraIds = ParaIdsCodec.encode(unit.members.map { it.id })
+            notes.firstOrNull { it.paraIds == paraIds }?.let { noteByAnchorIdx[unit.anchor.idx] = it }
+        }
+        val terms = KeyTermsCodec.decode(chapter.keyTermsJson).map { it.term }
+
+        // 批D学情：错题（最新 5，含作答）+ 随手问（最新 5）+ 读者批注（最新 5）
+        val wrong = db.quizAttemptDao().wrongLatestByChapter(chapterId, LEARNER_WRONG_MAX)
+        val qas = db.qaHistoryDao().latestByChapter(chapterId, LEARNER_QA_MAX)
+        val memos = db.paraMemoDao().byChapterOnce(chapterId).takeLast(LEARNER_MEMO_MAX)
+        val learner = buildLearnerContext(wrong, qas, memos)
+        val prevChapters = if (includePrevChapters) {
+            db.studyLoopDao().prevChapterGists(chapter.bookId, chapter.idx)
+                .takeLast(12).map { it.title to it.gist }
+        } else {
+            emptyList()
+        }
+        val pack = buildSummaryUserJson(
+            chapter.title, chapter.gist, terms, paragraphs, noteByAnchorIdx, learner, prevChapters,
+        )
+        PreparedSummary(chapter, pack, learner != null, bookSubject)
+    }
+
+    internal suspend fun persistSummary(
+        prepared: PreparedSummary,
+        result: SummaryBundle,
+        model: String,
+    ) {
+        val chapter = prepared.chapter
+        val chapterId = chapter.id
+        val allow = prepared.pack.allowedParaIdx
+        // 落库三连写包单事务：清旧作答、upsert 资产、排期种子要么全成要么全无
         db.withTransaction {
             // 重生成仅清空本章自测题作答（题目身份随总结包失效）；保留讲解自问（source=NOTE）作答
             if (db.chapterAssetDao().byChapter(chapterId) != null) {
@@ -158,8 +185,8 @@ class SummaryPlanner(
                     memoryMd = ParaRef.stripInvalid(result.memoryMd) { it in allow },
                     chainMd = ParaRef.stripInvalid(result.chainMd) { it in allow },
                     quizJson = QuizCodec.encode(result.questions),
-                    model = llm.model,
-                    promptVersion = summaryVersion(learner != null, bookSubject),
+                    model = model,
+                    promptVersion = summaryVersion(prepared.hasLearner, prepared.bookSubject),
                     createdAt = System.currentTimeMillis(),
                 ),
             )
@@ -181,13 +208,13 @@ class SummaryPlanner(
                 )
             }
         }
-        outcome
     }
 
     private fun summaryRequest(
         llm: ResolvedLlm,
         systemPrompt: String,
         userJson: String,
+        aiGate: AiConcurrency,
     ) = ChatRequest(
         baseUrl = llm.baseUrl, apiKey = llm.apiKey, model = llm.model,
         source = "章末总结",
@@ -198,6 +225,7 @@ class SummaryPlanner(
         rpmLimit = llm.rpmLimit,
         inputPricePerMillion = llm.inputPricePerMillion,
         outputPricePerMillion = llm.outputPricePerMillion,
+        shouldAbortRetry = { aiGate.isStopping },
         // 推理型模型的思考 token 计入 max_tokens：五件套输出长，预算须给足
         maxTokens = AiBudgets.OUTPUT_TOKENS_PLANNER,
         messages = listOf(AiMessage("system", systemPrompt), AiMessage("user", userJson)),

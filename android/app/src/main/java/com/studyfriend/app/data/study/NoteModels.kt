@@ -66,7 +66,7 @@ fun ExplainUnit.promptChars(): Int {
 }
 
 /** 批内输入字符硬上限：单批再怎么合并也不许越过一次调用的上下文预算（十万字级，见 AiBudgets.INPUT_CHARS_MAX） */
-const val NOTE_BATCH_CHARS_MAX = 60_000
+const val NOTE_BATCH_CHARS_MAX = 80_000
 
 /**
  * 待生成单元 → 批次（2026-12-12 请求合并）：按传入顺序贪心切批，两个上限谁先到就切——

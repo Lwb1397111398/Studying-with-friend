@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Build
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.ai.AiPauseController
 import com.studyfriend.app.data.ai.ResilientSecretStore
 import com.studyfriend.app.data.ai.SecretStore
 import com.studyfriend.app.data.bg.AndroidLongTaskDriver
@@ -72,6 +73,9 @@ class StudyApp : Application() {
     /** 全局 AI 互斥：粗读与讲解共用一把锁，任何时刻只跑一个 AI 任务（M4b §2.5） */
     val aiGate: AiGate = AiGate()
 
+    /** 全局 AI 优雅暂停控制器：在途流式照常接收落库，不再发新请求 */
+    val aiPauseController: AiPauseController = AiPauseController()
+
     /**
      * 阅读计时零头结转（批A：碎片会话不再丢失）：不足 1 分钟的余数挂在 app 级，
      * 下次阅读合计入账——频繁切 App 的 40~50 秒碎片会话也能攒成整分钟。
@@ -109,6 +113,7 @@ class StudyApp : Application() {
             chatJsonFn = AiClientChatJsonFn,
             scope = appScope,
             gate = aiGate,
+            pauseController = aiPauseController,
         )
     }
 
@@ -121,6 +126,7 @@ class StudyApp : Application() {
             chatTextFn = AiClientChatTextFn,
             scope = appScope,
             gate = aiGate,
+            pauseController = aiPauseController,
         )
     }
 
@@ -132,6 +138,7 @@ class StudyApp : Application() {
             settings = settingsRepo,
             scope = appScope,
             gate = aiGate,
+            pauseController = aiPauseController,
         )
     }
 
@@ -143,6 +150,7 @@ class StudyApp : Application() {
             settings = settingsRepo,
             scope = appScope,
             gate = aiGate,
+            pauseController = aiPauseController,
         )
     }
 
@@ -165,6 +173,7 @@ class StudyApp : Application() {
             scope = appScope,
             gate = aiGate,
             longTaskCoordinator = longTaskCoordinator,
+            pauseController = aiPauseController,
         )
     }
 
@@ -179,6 +188,7 @@ class StudyApp : Application() {
             scope = appScope,
             gate = aiGate,
             longTaskCoordinator = longTaskCoordinator,
+            pauseController = aiPauseController,
         )
     }
 

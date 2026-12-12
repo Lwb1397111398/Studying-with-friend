@@ -4,6 +4,8 @@ import android.content.Context
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.AiGate
+import com.studyfriend.app.data.ai.AiPauseController
+import com.studyfriend.app.data.ai.AiPausedException
 import com.studyfriend.app.data.bg.LongTaskCoordinator
 import com.studyfriend.app.data.bg.LongTaskKind
 import com.studyfriend.app.data.db.StudyDatabase
@@ -37,10 +39,11 @@ sealed interface ChapterAnalysisState {
     data class Failed(val chapterId: Long, val message: String, val keyIssue: Boolean = false) : ChapterAnalysisState
 }
 
-/** 单章三件套步骤结果：interruptedMessage 非空=中断；skipNotes=尽力而为跳过的步骤说明 */
+/** 单章三件套步骤结果：interruptedMessage 非空=中断；skipNotes=尽力而为跳过的步骤说明；paused=用户优雅暂停 */
 internal class ChapterStepsOutcome(
     val interruptedMessage: String?,
     val skipNotes: List<String>,
+    val paused: Boolean = false,
 )
 
 /**
@@ -65,6 +68,13 @@ internal suspend fun runChapterSteps(
     onProgress("粗读", 0, 0, 0)
     try {
         val outcome = rough.run(chapterId) { d, t, skipped -> onProgress("粗读", d, t, skipped) }
+        if (outcome.paused) {
+            return ChapterStepsOutcome(
+                "已暂停（粗读已完成 ${outcome.doneBlocks}/${outcome.totalBlocks} 块，已保存，随时可继续）",
+                skips,
+                paused = true,
+            )
+        }
         if (outcome.interruptedAtBlock != null) {
             return ChapterStepsOutcome(
                 "粗读中断：${outcome.interruptedReason ?: "未知原因"}。已完成部分已保存，重新运行会自动续跑",
@@ -73,6 +83,8 @@ internal suspend fun runChapterSteps(
         }
     } catch (e: CancellationException) {
         throw e
+    } catch (e: AiPausedException) {
+        return ChapterStepsOutcome(e.message ?: AiPausedException.PAUSED_MESSAGE, skips, paused = true)
     } catch (e: MissingKeyException) {
         throw e // launchTask 统一映射 Failed(keyIssue=true)，UI 引导去设置
     } catch (e: PlannerException) {
@@ -84,6 +96,13 @@ internal suspend fun runChapterSteps(
     onProgress("讲解", 0, 0, 0)
     try {
         val noteOutcome = note.run(chapterId) { d, t -> onProgress("讲解", d, t, 0) }
+        if (noteOutcome.paused) {
+            return ChapterStepsOutcome(
+                "已暂停（讲解已完成 ${noteOutcome.doneUnits}/${noteOutcome.totalUnits} 条，已保存，随时可继续）",
+                skips,
+                paused = true,
+            )
+        }
         if (noteOutcome.interruptedAtUnit != null) {
             return ChapterStepsOutcome(
                 "讲解中断：${noteOutcome.interruptedReason ?: "未知原因"}。已完成部分已保存，重新运行会自动续跑",
@@ -92,6 +111,8 @@ internal suspend fun runChapterSteps(
         }
     } catch (e: CancellationException) {
         throw e
+    } catch (e: AiPausedException) {
+        return ChapterStepsOutcome(e.message ?: AiPausedException.PAUSED_MESSAGE, skips, paused = true)
     } catch (e: MissingKeyException) {
         throw e
     } catch (e: Exception) {
@@ -105,6 +126,8 @@ internal suspend fun runChapterSteps(
             summary.run(chapterId)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: AiPausedException) {
+            return ChapterStepsOutcome(e.message ?: AiPausedException.PAUSED_MESSAGE, skips, paused = true)
         } catch (e: MissingKeyException) {
             throw e
         } catch (e: PlannerException) {
@@ -130,7 +153,8 @@ class ChapterAnalysisRunner(
     scope: CoroutineScope,
     gate: AiGate = AiGate(),
     private val longTaskCoordinator: LongTaskCoordinator? = null,
-) : AiTaskRunner<ChapterAnalysisState>(gate, scope) {
+    pauseController: AiPauseController? = null,
+) : AiTaskRunner<ChapterAnalysisState>(gate, scope, pauseController) {
 
     override val gateLabel = "一章到底"
 
@@ -146,6 +170,18 @@ class ChapterAnalysisRunner(
     override fun queuedState(id: Long): ChapterAnalysisState = ChapterAnalysisState.Queued(id)
     override fun failureState(id: Long, message: String, keyIssue: Boolean) =
         ChapterAnalysisState.Failed(id, message, keyIssue)
+    override fun pausedState(id: Long, message: String) = ChapterAnalysisState.Interrupted(id, message)
+
+    override fun onTaskPaused(id: Long, message: String) {
+        pauseController?.registerResumable("一章到底") { start(id) }
+        longTaskCoordinator?.complete(
+            kind = LongTaskKind.CHAPTER_ANALYSIS,
+            title = "「${activeChapterTitle.ifBlank { "本章" }}」一章到底已暂停",
+            message = message,
+            isError = false,
+            notifyCompletion = true,
+        )
+    }
 
     override fun onTaskCancelled(id: Long) {
         longTaskCoordinator?.complete(
@@ -196,7 +232,7 @@ class ChapterAnalysisRunner(
             onCancel = { stop() },
         )
         // 单章也有可并发的地方（章内讲解单元、粗读块）：按设置页「AI 最大并发」建同一个许可池
-        val aiGate = AiConcurrency(settings.aiMaxConcurrency())
+        val aiGate = AiConcurrency(settings.aiMaxConcurrency(), pause = pauseController)
         val outcome = runChapterSteps(
             RoughReadPlanner(db, context, settings, chatJsonFn, aiGate),
             NotePlanner(db, context, settings, chatTextFn, aiGate),
@@ -219,6 +255,18 @@ class ChapterAnalysisRunner(
                 max = 3,
                 onCancel = { stop() },
             )
+        }
+        if (outcome.paused) {
+            val msg = outcome.interruptedMessage ?: AiPausedException.PAUSED_MESSAGE
+            pauseController?.registerResumable("一章到底") { start(chapterId) }
+            longTaskCoordinator?.complete(
+                LongTaskKind.CHAPTER_ANALYSIS,
+                "「${chapter.title}」一章到底已暂停",
+                msg,
+                isError = false,
+                notifyCompletion = true,
+            )
+            return ChapterAnalysisState.Interrupted(chapterId, msg)
         }
         if (outcome.interruptedMessage != null) {
             longTaskCoordinator?.complete(

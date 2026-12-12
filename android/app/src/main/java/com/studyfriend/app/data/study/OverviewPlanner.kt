@@ -7,6 +7,7 @@ import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiMessage
 import com.studyfriend.app.data.ai.AiBudgets
+import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.PromptLoader
 import com.studyfriend.app.data.db.ChapterAssetEntity
@@ -31,6 +32,7 @@ class OverviewPlanner(
     private val context: Context,
     private val settings: SettingsRepository,
     private val chatTextFn: ChatTextFn,
+    private val gate: AiConcurrency? = null,
 ) {
 
     suspend fun run(
@@ -65,19 +67,26 @@ class OverviewPlanner(
         var bundle: OverviewBundle? = null
         for (attempt in 1..PARSE_ATTEMPTS) {
             coroutineContext.ensureActive()
+            gate?.pause?.throwIfPaused()
             val userJson = buildOverviewUserJson(book.title, chapters, assetByChapterId) +
                 if (attempt > 1) "\n\n上次输出不符合三标签格式，请严格按标签格式重新输出全部三段" else ""
             // 累计 partial 直通 UI（重试时归零重算）；按 STREAM_FLUSH_MS 节流发射
             val raw = StringBuilder()
             var lastFlush = 0L
-            val got = chatTextFn(overviewRequest(llm, systemPrompt, userJson)) { delta ->
-                raw.append(delta)
-                val now = System.currentTimeMillis()
-                if (now - lastFlush >= STREAM_FLUSH_MS) {
-                    lastFlush = now
-                    onDelta(raw.toString())
+            val req = overviewRequest(llm, systemPrompt, userJson).copy(
+                shouldAbortRetry = { gate?.isStopping == true },
+            )
+            val invokeCall: suspend () -> String = {
+                chatTextFn(req) { delta ->
+                    raw.append(delta)
+                    val now = System.currentTimeMillis()
+                    if (now - lastFlush >= STREAM_FLUSH_MS) {
+                        lastFlush = now
+                        onDelta(raw.toString())
+                    }
                 }
             }
+            val got = gate?.withSlot { invokeCall() } ?: invokeCall()
             bundle = OverviewParser.parse(got)
             if (bundle != null) {
                 retried = attempt > 1
