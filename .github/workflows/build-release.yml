@@ -20,6 +20,9 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # 2026-12-12 掉线事故：无超时的 job 会在 runner 半死不活时干等 49 分钟才判失联。
+    # 正常一次 6~10 分钟，给 30 分钟上限让失败早点暴露（超时=红，不会静默）。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +35,16 @@ jobs:
           java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v4
+
+      # 2026-12-12：release 构建（R8 + 154MB 包体）在低内存下会长时间 GC 直至 runner 失联。
+      # 先加 swap 兜底，再把堆从仓库默认（1.5G，为小内存本机调的）放大到 4G。
+      - name: 加 8G swap（防 R8 打包阶段被 OOM killer 杀掉）
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
 
       - name: 还原签名密钥（GitHub secret 注入；密钥本体已不入库）
         working-directory: android
@@ -48,7 +61,14 @@ jobs:
 
       - name: 构建 Release APK
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+        run: |
+          # 仓库 gradle.properties 的 -Xmx1536m 是给「小内存本机」的；CI runner 有 16G，
+          # 这里追加同名键覆盖它（Gradle 取最后出现的值），不动仓库里的本机配置。
+          printf '\norg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx2g\n' >> gradle.properties
+          tail -3 gradle.properties
+          ./gradlew assembleRelease --no-daemon
 
       - name: 发布到 latest Release
         env:
