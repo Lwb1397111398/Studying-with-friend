@@ -13,6 +13,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.serializer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -720,5 +721,62 @@ class AiClientTest {
         raw.write("HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n".toByteArray())
         raw.write(rawEvents.toByteArray(Charsets.UTF_8))
         raw.flush()
+    }
+
+    // ---------- 429 双面性分类（2026-12-11：限流 vs 额度耗尽，处置完全不同） ----------
+
+    @Test
+    fun chat_429WithQuotaBody_isQuotaAndNotRetryable() {
+        val server = MiniHttpServer { _, _, _, resp ->
+            resp.errorBody(
+                429,
+                """{"error":{"message":"You exceeded your current quota, please check your plan and billing details",
+                   "type":"insufficient_quota","code":"insufficient_quota"}}""",
+            )
+        }
+        try {
+            val e = runCatching { runBlocking { AiClient.chat(request(server.baseUrl)) } }.exceptionOrNull()
+            assertTrue("应是 AiException，实际 $e", e is AiException)
+            e as AiException
+            assertEquals(429, e.httpCode)
+            assertEquals("含 insufficient_quota 必须判额度耗尽", AiFailKind.QUOTA, e.kind)
+            assertFalse("额度耗尽重试必撞同一面墙", e.retryable)
+            assertTrue("文案要引导换渠道", e.message.orEmpty().contains("切换渠道"))
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun chat_429WithRateLimitBody_isRetryableRateLimit() {
+        val server = MiniHttpServer { _, _, _, resp ->
+            resp.errorBody(
+                429,
+                """{"error":{"message":"Rate limit reached for requests (RPM) in organization org-x,
+                   please try again later","type":"rate_limit_exceeded"}}""",
+            )
+        }
+        try {
+            val e = runCatching { runBlocking { AiClient.chat(request(server.baseUrl)) } }.exceptionOrNull()
+            e as AiException
+            assertEquals(AiFailKind.RATE_LIMIT, e.kind)
+            assertTrue("限流可以退避重试", e.retryable)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun classifyFailure_matrix() {
+        // 402 = 余额不足：无论是哪个中转的措辞都按额度耗尽
+        assertEquals(AiFailKind.QUOTA, AiClient.classifyFailure(402, ""))
+        assertEquals(AiFailKind.QUOTA, AiClient.classifyFailure(402, "payment required"))
+        // 403 有时被中转用来表示欠费停用，靠 body 区分鉴权与额度
+        assertEquals(AiFailKind.QUOTA, AiClient.classifyFailure(403, """{"error":"账户余额不足"}"""))
+        assertEquals(AiFailKind.FATAL, AiClient.classifyFailure(403, "invalid api key"))
+        // 429 只提 quota 不带 rate/too many → 额度耗尽；带限流特征 → 限流
+        assertEquals(AiFailKind.QUOTA, AiClient.classifyFailure(429, "current quota exceeded"))
+        assertEquals(AiFailKind.RATE_LIMIT, AiClient.classifyFailure(429, "too many requests, quota per minute"))
+        assertEquals(AiFailKind.FATAL, AiClient.classifyFailure(401, "unauthorized"))
     }
 }

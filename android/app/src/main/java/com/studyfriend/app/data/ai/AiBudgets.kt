@@ -20,6 +20,33 @@ object AiBudgets {
     const val OUTPUT_TOKENS_ROUGH_MIN = 16_384
     const val OUTPUT_TOKENS_ROUGH_MAX = 32_768
 
+    // ---- 段落讲解批次化（2026-12-12 请求合并） ----
+
+    /**
+     * 讲解批大小合法区间：1 = 关闭批次化（逐单元，旧行为，一键回退）；上限 8 由下面
+     * 的输出预算除出来——再大就撞 32768 的输出天花板，截断风险不可控。
+     */
+    const val NOTE_BATCH_MIN = 1
+    const val NOTE_BATCH_MAX = 8
+    const val NOTE_BATCH_DEFAULT = 3
+
+    /** 单个讲解单元的输出预算（粗估：中文 1 字 ≈ 1 token；friendly 600/900 字 + 要点/自测/类比） */
+    private const val NOTE_UNIT_TOKENS_STANDARD = 1_500
+    private const val NOTE_UNIT_TOKENS_DEEP = 2_000
+
+    /** 批级结构开销（标签包裹）与推理模型思考 token 余量 */
+    private const val NOTE_BATCH_OVERHEAD_TOKENS = 2_000
+
+    /**
+     * 讲解批调用的输出预算：批大小 × 单元预算 + 批开销，钳在 [单单元预算, 32768]。
+     * 批大小 1 时等于 [OUTPUT_TOKENS_PLANNER]（与批次化之前的单单元调用完全一致）。
+     */
+    fun noteBatchTokens(batchSize: Int, detailLevel: String): Int {
+        val perUnit = if (detailLevel == "深入") NOTE_UNIT_TOKENS_DEEP else NOTE_UNIT_TOKENS_STANDARD
+        val raw = batchSize.coerceAtLeast(1) * perUnit + NOTE_BATCH_OVERHEAD_TOKENS
+        return raw.coerceIn(OUTPUT_TOKENS_PLANNER, OUTPUT_TOKENS_ROUGH_MAX)
+    }
+
     /** 视觉单页整页转写 / 竖排目视判定（短答钉死格式） */
     const val OUTPUT_TOKENS_VISION_PAGE = 8_000
     const val OUTPUT_TOKENS_VISION_JUDGE = 2_000

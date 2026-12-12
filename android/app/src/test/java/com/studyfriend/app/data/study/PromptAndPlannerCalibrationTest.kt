@@ -66,6 +66,9 @@ class PromptAndPlannerCalibrationTest {
         try {
             val settings = SettingsRepository(d, FakeSecretStore())
             settings.seedMainProfile("https://api.example.com/v1", "m-test", 0.3, "sk-test")
+            // 本用例验证"批注只失效目标单元"，断言按逐单元口径（2 单元 = 2 次调用）：
+            // 2026-12-12 批次化默认 3 后必须显式锁 1，批路径另有 NotePlannerBatchTest
+            settings.saveAiNoteBatch(1)
 
             val bId = d.bookDao().insert(
                 BookEntity(

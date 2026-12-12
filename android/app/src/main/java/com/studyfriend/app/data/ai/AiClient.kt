@@ -37,8 +37,40 @@ import javax.net.ssl.SSLException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
-/** AI 调用失败，message 为可直接展示的中文；httpCode 非 2xx 时携带（M4 粗读用于区分可否重试） */
-class AiException(message: String, val httpCode: Int? = null) : Exception(message)
+/**
+ * 失败性质（2026-12-11 老板诉求「限流/额度耗尽别一直重试，赶紧停我好切渠道」）：
+ * 决定这一次失败该「退避重试」还是「整批立即停」。
+ */
+enum class AiFailKind {
+    /** 服务商侧限流（RPM/TPM/并发打满）：等窗口过去有恢复可能，可退避重试 */
+    RATE_LIMIT,
+
+    /** 账户额度耗尽 / 欠费 / 余额不足：重试只是重复撞墙，必须充值或换渠道 */
+    QUOTA,
+
+    /** 鉴权/权限/路径错：重试白打请求 */
+    FATAL,
+
+    /** 其它（超时、解析、未知）：按旧口径退避重试 */
+    OTHER,
+}
+
+/** AI 调用失败，message 为可直接展示的中文；httpCode 非 2xx 时携带；kind 决定是否还值得重试 */
+class AiException(
+    message: String,
+    val httpCode: Int? = null,
+    val kind: AiFailKind = AiFailKind.OTHER,
+) : Exception(message) {
+
+    /** 是否值得退避重试：额度耗尽/鉴权类一律不重试（重试只烧时间与请求数，还会把日志刷成一片红） */
+    val retryable: Boolean
+        get() = kind != AiFailKind.QUOTA && kind != AiFailKind.FATAL && httpCode !in NO_RETRY_CODES
+
+    companion object {
+        /** 重试必败的状态码（402=余额不足，401/403=鉴权，404=路径） */
+        val NO_RETRY_CODES = setOf(401, 402, 403, 404)
+    }
+}
 
 /** images：data URI 形式（data:image/png;base64,…）的图片，供视觉模型；空 = 纯文本消息 */
 data class AiMessage(val role: String, val content: String, val images: List<String> = emptyList())
@@ -142,7 +174,7 @@ object AiClient {
                 call.execute().use { resp ->
                     val code = resp.code
                     if (code !in 200..299) {
-                        throw AiException(friendlyHttp(code, errorHead(resp)), httpCode = code)
+                        throw httpFailure(code, errorHead(resp))
                     }
                     val text = resp.body?.string() ?: ""
                     parseModelIds(text).distinct().sorted()
@@ -240,10 +272,10 @@ object AiClient {
                                         return@use
                                     }
                                 }
-                                throw AiException(friendlyHttp(r.code, bodyStr), httpCode = 400)
+                                throw httpFailure(400, bodyStr)
                             }
                             if (r.code !in 200..299) {
-                                throw AiException(friendlyHttp(r.code, errorHead(r)), httpCode = r.code)
+                                throw httpFailure(r.code, errorHead(r))
                             }
 
                             val think = ThinkSuppressor { t ->
@@ -579,11 +611,58 @@ object AiClient {
             else -> ""
         }
 
-    private fun friendlyHttp(code: Int, body: String): String = when (code) {
-        401, 403 -> "API Key 无效或无权限"
+    /**
+     * HTTP 非 2xx 统一出口（2026-12-11）：先判性质再给人话文案。
+     * 额度耗尽与限流都会返回 429，但处置完全不同——额度耗尽重试只会一直撞，
+     * 限流退避窗口后可能恢复。分类结果同时决定 [AiException.retryable] 与熔断策略。
+     */
+    private fun httpFailure(code: Int, body: String): AiException {
+        val kind = classifyFailure(code, body)
+        return AiException(friendlyHttp(code, body, kind), httpCode = code, kind = kind)
+    }
+
+    private fun friendlyHttp(code: Int, body: String, kind: AiFailKind): String = when (code) {
+        401 -> "API Key 无效或无权限"
+        402 -> "账户余额不足或额度已耗尽，请充值或切换渠道后重试"
+        403 -> if (kind == AiFailKind.QUOTA) "账户额度已耗尽或欠费，请充值或切换渠道后重试" else "API Key 无效或无权限"
         404 -> "接口路径不存在，检查 API 地址"
-        429 -> "请求太频繁或额度用尽"
+        429 -> if (kind == AiFailKind.QUOTA) "账户额度已耗尽，请充值或切换渠道后重试" else "请求太频繁或额度用尽"
         else -> "请求失败（HTTP $code）${if (body.isNotBlank()) "：$body" else ""}"
+    }
+
+    /**
+     * 失败分类（单测锚点，2026-12-11）：429 既可能是限流也可能是额度耗尽，靠响应体区分。
+     * 余额/欠费类强信号一律按额度耗尽（不可恢复）；笼统提到 quota 但明确带 rate/too many
+     * 的仍按限流（可退避）。
+     */
+    internal fun classifyFailure(code: Int, body: String): AiFailKind {
+        if (code == 402) return AiFailKind.QUOTA
+        if (code == 401 || code == 404) return AiFailKind.FATAL
+        val b = body.lowercase()
+        val quota = looksLikeQuota(b)
+        return when {
+            code == 403 -> if (quota) AiFailKind.QUOTA else AiFailKind.FATAL
+            code == 429 -> if (quota) AiFailKind.QUOTA else AiFailKind.RATE_LIMIT
+            else -> AiFailKind.OTHER
+        }
+    }
+
+    /** 额度/余额耗尽的响应体特征（中英双语；只认强信号，避免把「请求数配额」误判成欠费） */
+    private val QUOTA_MARKERS = listOf(
+        "insufficient_quota", "insufficient quota", "exceeded your current quota",
+        "insufficient_balance", "insufficient balance", "insufficient credit", "credit balance",
+        "billing", "payment required", "payment_required", "out of credits", "no credit",
+        "余额", "欠费", "额度不足", "额度已用尽", "额度用尽", "超出额度", "充值",
+    )
+
+    private fun looksLikeQuota(lowerBody: String): Boolean {
+        if (QUOTA_MARKERS.any { lowerBody.contains(it) }) return true
+        // 只说 quota、且没有限流特征 → 按额度耗尽处理（Google 系 "You exceeded your current quota"）
+        return lowerBody.contains("quota") &&
+            !lowerBody.contains("rate limit") &&
+            !lowerBody.contains("too many") &&
+            !lowerBody.contains("rpm") &&
+            !lowerBody.contains("tpm")
     }
 
     /**

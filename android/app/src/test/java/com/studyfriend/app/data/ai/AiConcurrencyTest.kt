@@ -6,6 +6,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,5 +56,29 @@ class AiConcurrencyTest {
         // 超过上限收敛到 MAX：20 个任务也不会真开 20 路
         val peak = peakOf(AiConcurrency(99), tasks = 20)
         assertTrue("越界值应收敛到 ${AiConcurrency.MAX}，实际峰值 $peak", peak <= AiConcurrency.MAX)
+    }
+
+    @Test
+    fun withSlotFailsFastAfterBreakerTrips() = runBlocking {
+        val gate = AiConcurrency(3)
+        gate.breaker.report(AiException("额度耗尽", httpCode = 429, kind = AiFailKind.QUOTA))
+        var ran = false
+        val e = runCatching { gate.withSlot { ran = true } }.exceptionOrNull()
+        assertTrue("熔断后应直接抛人话异常，实际 $e", e is AiException)
+        assertEquals(AiFailKind.QUOTA, (e as AiException).kind)
+        assertFalse("熔断后不该再发请求", ran)
+    }
+
+    @Test
+    fun failureReportsTripTheSharedBreaker() = runBlocking {
+        // 10 并发共用一道闸：任一 lane 报额度耗尽，整闸立刻停（这正是老板要的「一起停」）
+        val gate = AiConcurrency(3)
+        runCatching {
+            gate.withSlot { throw AiException("额度耗尽", httpCode = 429, kind = AiFailKind.QUOTA) }
+        }
+        assertTrue(gate.breaker.isBlocked)
+        val secondRan = AtomicInteger(0)
+        runCatching { gate.withSlot { secondRan.incrementAndGet() } }
+        assertEquals("第二个 lane 不该真发请求", 0, secondRan.get())
     }
 }

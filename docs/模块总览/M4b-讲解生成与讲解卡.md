@@ -1,7 +1,8 @@
 # M4b 讲解生成与讲解卡 · 模块总览
 
 > 状态：✅ 完成（计划 v1 76 分不通过 → v2 93 分通过 → 实现 → **实现质检 93 分通过**（无 P0/P1，5 P2 趁热全修））
-> 验证：**130/130 单测全绿**（M4b 新增 28 例），assembleDebug + assembleRelease 双绿（debug 19.7MB / release 15.6MB）
+> 验证：**130/130 单测全绿**（M4b 首轮新增 28 例），assembleDebug + assembleRelease 双绿（debug 19.7MB / release 15.6MB）
+> 2026-12-12 批次化追加：**全量 136 类 1262 例（1261 通过 / 1 跳过 / 0 失败）+ assembleDebug 绿**，本模块新增 28 例
 
 ## 功能清单
 
@@ -10,9 +11,10 @@
 | AiGate 全局互斥 | Mutex.tryLock 原子占锁 + label/busy StateFlow；粗读与讲解共用一把锁，任何时刻只跑一个 AI 任务；end() 仅持有者 finally 调用（tryBegin 失败路径不触发 end） |
 | join 模式自替换 | start 捕获旧 job → cancel → 新协程 `old?.join()` 后再 tryBegin——旧 job 的 finally gate.end() 必先于 join 返回，消除"cancel 异步、旧锁未释放、新任务假失败"竞态；stop() 只 cancel 不清 job 引用（供下次 join） |
 | 讲解单元枚举 | `enumerateUnits`：EXPLAIN 段→单段单元；GROUP 按 groupId 值聚合（与 M4a countUnits 口径一致），锚=组内 idx==groupId 成员、缺失（孤儿组员）回退组内最小 idx；组员<2 退化单段、>3 截前 3；SKIP/NONE/groupId null 不成单元 |
-| 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 逐单元 chatJson（**单元级 N 路并发**，N = 设置页「AI 最大并发」，1 = 全串联；单元级重试 3 次，401/403/404 直断）→ 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
+| 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 分批 chat 文本流（**批次级 N 路并发**，N = 设置页「AI 最大并发」，1 = 全串联；单元级重试 3 次，`AiException.retryable=false` 的直断=鉴权/额度耗尽；退避可被渠道熔断提前唤醒）→ 标签解析 → 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
+| **批次化（2026-12-12 请求合并）** | 一次请求打包 1~8 个讲解单元（设置页「讲解批大小」，默认 3，1 = 逐单元旧行为）。批调用在学科化 `explain_note` 之后追加 `explain_note_batch.txt`（输入改 `units[]`、输出用 `<单元 id="N">` 包裹、六个标签规则一字不变）；`NoteBatchParser` 切块复用 `NoteTaggedParser`；**部分成功即落库**，缺的单元退回单单元路径补跑（每单元最多 1 轮），不重发整批。gist/terms 提到批级只发一次。单章 8 单元：10~12 次请求 → 5~7 次 |
 | 缓存判定 | paraIds 精确匹配 + promptVersion==NOTE_VERSION + friendly 非空三条件；版本过期/force 先删旧行再重生成，插入前再删一次防重 |
-| prompt 输入 | 章 gist/terms + 组内 why（"；"连接）+ 前后段各 800 字 + 段落文本（每段 2500、合计 6000 封顶，余量耗尽即止不出空串条目）；temperature 0.5 / maxTokens 2000（总计划 §75） |
+| prompt 输入 | 章 gist/terms（批路径只发一次）+ 组内 why（"；"连接）+ 前后段各 200 字 + 段落文本（每段 10000、合计 40000 封顶，余量耗尽即止不出空串条目）；temperature 0.5 / maxTokens = `AiBudgets.noteBatchTokens(批大小, 详略档)`（批 1 = 16000，批 8 深入 = 18000 → 上限 32768） |
 | 输出规整 | NoteParser：friendly 缺失按单元失败走重试；title 回退锚段前 16 字；analogy 80 / keyPoints 过滤截 5 条各 30 字 / memoryHook 40 / check_questions 过滤截 3（M5 自测卡输入） |
 | 讲解工具条四态 | NoteBar（ActionBar 之下、要点卡之上）：进行中（进度 x/y+停止）/ 另一任务占用（禁用提示）/ 全部生成（N 处+重新生成）/ 部分·无（"让搭子讲解本章（共 N 处）"或"继续生成（已有 x/N）"）；中断原因以小字同现；单元空不渲染；状态按数据推导，进程重启可恢复"继续"入口 |
 | force 二次确认 | "重新生成"先弹确认框（覆盖现有讲解），确认才 force=true |
@@ -24,27 +26,33 @@
 - `android/app/src/main/java/com/studyfriend/app/data/study/NotePlanner.kt`、`NoteModels.kt`、`NoteRunner.kt`、`ReNote.kt`
 - `android/app/src/main/java/com/studyfriend/app/ui/components/AiStreamBlock.kt`
 - `android/app/src/main/java/com/studyfriend/app/ui/screens/ReNoteSheet.kt`
-- `android/app/src/main/assets/prompts/explain_note.txt`、`explain_note_humanities.txt`、`explain_note_stem.txt`、`renote.txt`
-- `android/app/src/test/java/com/studyfriend/app/data/study/NotePlannerTest.kt`、`PromptAndPlannerCalibrationTest.kt`、`android/app/src/test/java/com/studyfriend/app/ui/AiStreamBlockTest.kt`
+- `android/app/src/main/assets/prompts/explain_note.txt`、`explain_note_humanities.txt`、`explain_note_stem.txt`、`explain_note_batch.txt`、`renote.txt`
+- `android/app/src/test/java/com/studyfriend/app/data/study/NotePlannerTest.kt`、`NotePlannerBatchTest.kt`、`NoteBatchParserTest.kt`、`PromptAndPlannerCalibrationTest.kt`、`android/app/src/test/java/com/studyfriend/app/ui/AiStreamBlockTest.kt`
 
 ## 关键文件
 
 ```
 data/ai/AiGate.kt               全局互斥 Gate（Mutex.tryLock + label/busy StateFlow）
-data/study/NoteModels.kt        ExplainUnit/enumerateUnits/textsForPrompt/NotePlan/NoteParser/ParaIdsCodec/decode helpers
-data/study/NotePlanner.kt       批量流水线：枚举→孤儿清理→缓存→逐单元重试→先删后插
+data/ai/AiBudgets.kt            批大小常量 + noteBatchTokens(批大小, 详略档) 输出预算
+data/study/NoteModels.kt        ExplainUnit/enumerateUnits/textsForPrompt/promptChars/batchUnits/batchBy/NoteTaggedParser/NoteBatchParser/ParaIdsCodec
+data/study/NotePlanner.kt       流水线：枚举→孤儿清理→缓存→切批→批调用→部分落库→缺单元补跑→先删后插
 data/study/NoteRunner.kt        全局单例：唯一 Job、五态 StateFlow、start/stop、join 模式自替换
 data/study/RoughReadRunner.kt   join 模式改造 + gate 注入（与讲解共用 AiGate）
 data/study/RoughReadPlanner.kt  AiClientChatJsonFn 注入点 + 共享顶层 jsonEsc
 data/db/Daos.kt                 ParaNoteDao：byChapterFlow/byChapterOnce/deleteByParaIds/deleteById
+data/SettingsRepository.kt      aiNoteBatch()/saveAiNoteBatch()（settings KV，无需 Room 迁移）
 StudyApp.kt                     database/appScope/aiGate/settingsRepo + 双 Runner 注入
 ui/components/AiStreamBlock.kt 共用流式 AI 对话状态机与 ThinkingFoldBlock/AiStreamingBubble/AiStreamErrorBlock（100ms 节流+思考完成自动折叠）
 ui/screens/QuickQaSheet.kt     随手问内容（QuickQaContent，抽屉与平板右侧伴读分栏双态复用+侧栏内历史切屏）
 ui/screens/ReNoteSheet.kt      换个讲法内容（ReNoteContent，抽屉与平板右侧伴读分栏双态复用）
+ui/screens/SettingsScreen.kt   「讲解批大小」步进（1=逐段 … 8 段/批）
 ui/screens/ReadScreen.kt        NoteBar 四态 + NoteCard + 锚段卡片挂载 + force 确认框（托管至 ReadViewModel）
-assets/prompts/explain_note.txt 搭子人格 + user 字段说明 + JSON 规格（300~600 字主体/check_questions 0~3）
+assets/prompts/explain_note.txt 搭子人格 + user 字段说明 + 六个标签段规格（300~600 字主体/check_questions 0~3）
+assets/prompts/explain_note_batch.txt  批包装说明：units[] 输入、<单元 id> 包裹、批约束（叠在学科化 explain_note 之后，无学科变体）
 test/.../NoteModelsTest.kt      12 例（枚举 5 / 截断 1 / 解析 5 / codec 1）
-test/.../NotePlannerTest.kt     10 例（Robolectric+真内存库+FakeChat 按 NotePlan.serializer() 分流）
+test/.../NoteBatchParserTest.kt 16 例（解析 10 / 切批 5 / 空输入 1；纯 JVM 无 Robolectric）
+test/.../NotePlannerTest.kt     10 例（Robolectric+真内存库+FakeChat；**全体锁 batch=1** 保住逐单元口径）
+test/.../NotePlannerBatchTest.kt 9 例（一次请求多卡/合法 JSON/批1旧行为/部分补跑/截断兜底/截断补跑/缓存夹心/中断序号/整批失败/单元级白名单）
 test/.../NoteRunnerGateTest.kt  3 例（Gate 互斥 2 + 自替换 1）
 test/.../AiStreamBlockTest.kt   3 例（ThinkingFoldBlock 流式/完成点击展开收起 + ErrorBlock 回调）
 test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
@@ -66,10 +74,24 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 12. **Interrupted 原因小字展示**（质检 P2-4）：NoteBar 部分/无 note 分支下以 bodySmall 同现"已完成 x/y 条讲解，中断于第 N 条：原因"，对齐 M4a ActionBar 做法。
 13. **StudyApp 共享 settingsRepo**（质检 P2-5）：SettingsRepository 无状态（读时解密），双 Runner 共享一份。
 14. **构建备忘**：release 用 1280m 堆（M4a 踩坑 11 沿用）；测试与双 APK 一条命令跑齐 `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease`。
+15. **批次化不升 NOTE_VERSION（2026-12-12 留档决策）**：批次化只改"怎么发"（一次发几个单元、批输出怎么包裹），产物规格（`ParaNoteEntity` 六字段、六个标签、字数区间）完全不变，两条路径产出的卡结构一致。升版本号会让老板机器上所有已生成讲解卡全部失效重生成，直接违反"防烧钱"红线。**质量若在实测中明显变差，回退手段是"讲解批大小调回 1"，不是升版本号清缓存。**
+16. **批 prompt 用"叠加"而不是"复制"**：批次说明单独放 `explain_note_batch.txt`，运行时拼在学科化 `explain_note(_humanities/_stem).txt` 之后。理由是三个学科变体各复制一份批版会立刻漂移（改了单单元版忘了改批版）；叠加以单单元版为唯一真相源，学科语气零损失（`PromptLoader` 找不到 `explain_note_batch_humanities` 会平滑回退本文件）。
+17. **批次化的天花板是输出不是输入**：输入侧已有十万字预算，卡住的是每单元 1000~1400 字正文。因此批大小上限 8 由 `noteBatchTokens` 反推（8 × 2000(深入) + 2000 开销 ≤ 32768），不是拍的。**批内输入字符另设 60000 硬上限**（`NOTE_BATCH_CHARS_MAX`）：一个单元最多 40000 字，批 8 会到 32 万字，光按单元数切批会撑爆上下文——切批必须同时看单元数与字符数。
+18. **部分成功即落库 + 缺单元单路径补跑**（不是重发整批）：批输出被截断时，重发整批等于把已写好的单元重烧一遍钱；补跑后最坏请求数（1 批 + 缺数）仍 ≤ 逐单元的总数，不比现状贵。补跑用单单元 prompt（批说明里的 `units[]` 对单单元调用是噪音）。
+19. **补跑失败要报准序号**：`NoteUnitException(ordinal)` 专为"中断于第 N 条"服务——不做这个信号，中断点会退化成"批首单元序号"，UI 上的小字会把责任指到没出错的那条。
+20. **默认批 3 会改既有测试的调用计数**：`NotePlannerTest`（10 处 `assertEquals(n, noteCalls)`）、`PromptAndPlannerCalibrationTest`、`ChapterAnalysisRunnerTest`、`BookAnalysisRunnerTest`、`LongTaskCoordinatorTest` 全是"N 单元 = N 次调用"口径，**必须显式 `saveAiNoteBatch(1)` 锁死**（不是放宽断言）；批路径的默认设置端到端由 `ChapterAnalysisRunnerTest.runChapter_defaultBatchSizePacksUnitsIntoOneRequest` 单独覆盖。
 
 ## 测试矩阵（M4b 新增 28 例，全项目 130/130 绿）
 
 - NoteModels（12）：枚举 5（EXPLAIN 单段 / GROUP 按 groupId 值聚合 / 孤儿组员锚回退最小 idx / 组员<2 退化与 >3 截 3 / SKIP·NONE·groupId null 不成单元）+ textsForPrompt 每段 2500·合计 6000 封顶 + 解析 5（合法全保留 / friendly 缺失抛 PlannerException / title 空回退锚段前 16 字 / keyPoints 过滤空白截 5 各 30 字 / questions 过滤截 3）+ ParaIdsCodec 确定性往返
+
+> 上表为 M4b 首轮口径（textsForPrompt 现已放宽到每段 10000·合计 40000，见"功能清单·prompt 输入"）。
+
+### 批次化（2026-12-12 新增 26 例）
+
+- NoteBatchParser（16，纯 JVM）：整批解析 / 缺一个只回其余 / 一个都解析不出=空 map / 最后一个单元未闭合仍捞回 / 截断在 `<讲解>` 之前丢弃交补跑 / id 乱序按值映射 / 幻觉 id 丢弃 / 重复块先到生效 / 单元内 friendly 缺失跳过 / id 不带引号也认 / batchBy 按数量切 / 按字符先切 / 超限单元独占一批 / batchUnits 批 1 = 逐单元粒度 / 默认 60000 字符上限 / promptChars 与 textsForPrompt 同口径 / 空输入
+- NotePlannerBatch（9，Robolectric+真库）：3 单元 1 次请求写 3 张卡 / 批 user JSON 合法且 gist·terms 只发一次 / 批 1 不带批说明（旧行为）/ 部分输出只补跑缺的那个 / 截断兜底零补跑 / 截断在讲解前则补跑 / 缓存夹心只发未命中 / 补跑失败中断点指向自己的序号 / 整批不可解析按 ATTEMPTS 重试后中断 / 每单元各自的〔pN〕白名单
+- 集成（1，ChapterAnalysisRunnerTest）：默认批 3 下"一章到底"端到端跑通且讲解只发 1 次
 - NotePlanner（10，Robolectric+FakeChat）：批量生成落库（字段映射+questionsJson 解码断言）/ 缓存命中全跳（noteCalls=0）/ 版本过期重生成 / 重生成不累积（两行旧版→run 后 1 行）/ 中断保留已完成+续跑补齐（首次 4 调用成功、续跑 1 调用）/ 401 直断（1 调用）/ 无 Key 抛 MissingKeyException / force 全重生成 / 空单元 Succeeded+孤儿清理（rogue 行删净）/ 有效 note 清理保留
 - NoteRunnerGate（3，共享同一 AiGate 实例）：讲解进行中拒粗读（"另一项 AI 任务"）/ 粗读进行中拒讲解 / 自替换 join 后重获 gate 正常 Succeeded（entered 信号消竞态）
 - M4bUiSmoke（3，StudyApp 文件库沙盒）：NoteCard 全区块渲染 / 无 note 时生成按钮 / 全部生成态+重新生成
@@ -95,4 +117,6 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-11 · 并发测试竞态修复：PromptAndPlannerCalibrationTest 改用 AtomicInteger、Collections.synchronizedList 与单线程 SQLite 执行器，消除默认 3 路并发下测试替身计数抖动（3/3 通过，M4b 生产逻辑不变）。
+2026-12-12 · **请求合并批次化上线**（`docs/plans/2026-12-12-请求合并批次化`）：讲解从"一个单元一次请求"改为"一次请求打包 1~8 个单元（默认 3）"——新增 `explain_note_batch.txt`（叠在学科化 explain_note 之后）、`NoteBatchParser`（切块复用 `NoteTaggedParser`、截断兜底、幻觉 id 丢弃）、`batchBy`/`batchUnits` 切批（单元数 + 60000 字符双上限）、`AiBudgets.noteBatchTokens`、设置页「讲解批大小」+ `SettingsRepository.aiNoteBatch`（settings KV，无 Room 迁移）。`NotePlanner` 改为"领批 → 批调用 → 部分落库 → 缺单元单路径补跑"，`NOTE_VERSION` 不动（决策 15）。单章 8 单元：10~12 次请求 → 5~7 次（−45%），输入 token 约 −15%。真机项留验：批 3 靠后单元的细致度观感、批调用耗时与首卡延迟、真实 429 下行为。
+
+（历史）**渠道熔断接入讲解流水线**：单元级重试不再无脑撞墙——`AiException.retryable` 收口（401/402/403/404 与额度耗尽直断），退避等待改为可被 `AiChannelBreaker` 提前唤醒，`stillBlocked` 后不再领新单元。十并发下撞限流/额度耗尽时整批立刻停，中断原因直接写「请切换渠道后重试」。（历史）并发测试竞态修复：PromptAndPlannerCalibrationTest 改用 AtomicInteger、Collections.synchronizedList 与单线程 SQLite 执行器，消除默认 3 路并发下测试替身计数抖动（3/3 通过，M4b 生产逻辑不变）。

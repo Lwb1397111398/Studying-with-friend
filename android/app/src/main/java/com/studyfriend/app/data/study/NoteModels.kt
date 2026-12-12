@@ -52,6 +52,59 @@ fun ExplainUnit.textsForPrompt(): List<String> {
     return out
 }
 
+/**
+ * 单元进 prompt 的估算字符量（2026-12-12 请求合并）：与 [textsForPrompt] 同口径
+ * （每段 10000、合计 40000），只用于切批估算，不参与实际截断——两处规则改动必须同步。
+ */
+fun ExplainUnit.promptChars(): Int {
+    var total = 0
+    for (p in members) {
+        if (total >= 40_000) break
+        total += minOf(p.text.length, 10_000, 40_000 - total)
+    }
+    return total
+}
+
+/** 批内输入字符硬上限：单批再怎么合并也不许越过一次调用的上下文预算（十万字级，见 AiBudgets.INPUT_CHARS_MAX） */
+const val NOTE_BATCH_CHARS_MAX = 60_000
+
+/**
+ * 待生成单元 → 批次（2026-12-12 请求合并）：按传入顺序贪心切批，两个上限谁先到就切——
+ * 单元数到 [batchSize]、单元正文字符数到 [maxChars]。单单元超字符上限时独占一批（不拆单元，
+ * 拆了讲解就断了）。[batchSize]=1 时每单元一批，等价于批次化之前的逐单元行为。
+ */
+fun batchUnits(
+    units: List<ExplainUnit>,
+    batchSize: Int,
+    maxChars: Int = NOTE_BATCH_CHARS_MAX,
+): List<List<ExplainUnit>> = batchBy(units, batchSize, maxChars) { it.promptChars() }
+
+/** [batchUnits] 的泛型本体：调用侧的实际待生成条目（带 paraIds/批注/序号）也能按同一规则切批 */
+fun <T> batchBy(
+    items: List<T>,
+    batchSize: Int,
+    maxChars: Int = NOTE_BATCH_CHARS_MAX,
+    charsOf: (T) -> Int,
+): List<List<T>> {
+    if (items.isEmpty()) return emptyList()
+    val size = batchSize.coerceAtLeast(1)
+    val out = ArrayList<List<T>>()
+    var cur = ArrayList<T>()
+    var chars = 0
+    for (item in items) {
+        val c = charsOf(item)
+        if (cur.isNotEmpty() && (cur.size >= size || chars + c > maxChars)) {
+            out.add(cur)
+            cur = ArrayList()
+            chars = 0
+        }
+        cur.add(item)
+        chars += c
+    }
+    if (cur.isNotEmpty()) out.add(cur)
+    return out
+}
+
 /** AI 讲解输出（总计划 §75 规格，字段名沿用） */
 @Serializable
 data class NotePlan(
@@ -146,6 +199,47 @@ object NoteTaggedParser {
         return questions.indices
             .map { CheckQuestion(questions[it].toString().trim(), answers[it].toString().trim()) }
             .filter { it.q.isNotBlank() && it.a.isNotBlank() }
+    }
+}
+
+/**
+ * 批输出解析（2026-12-12 请求合并）：按 `<单元 id="N">…</单元>` 切块，每块交给
+ * [NoteTaggedParser] 解析（六个标签的容错规则完全复用）。
+ *
+ * **部分成功即成功**：解析出来的单元交回调用侧立刻落库，缺的单元由调用侧走单单元路径
+ * 补跑——一批里靠后的单元被输出上限截断，不会毁掉前面已经写好的内容。
+ */
+object NoteBatchParser {
+
+    private val unitBlock = Regex(
+        """<单元\s*id\s*=\s*["']?(\d+)["']?\s*>(.*?)</单元>""",
+        RegexOption.DOT_MATCHES_ALL,
+    )
+    private val unitOpen = Regex("""<单元\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+
+    /**
+     * @param allowedIds 本批实际发出去的单元编号（批内下标）——白名单外的一律当幻觉丢弃
+     * @return 编号 → 解析结果；缺的编号就是需要补跑的单元
+     */
+    fun parse(raw: String, allowedIds: Set<Int>): Map<Int, NotePlan> {
+        val out = LinkedHashMap<Int, NotePlan>()
+        for (m in unitBlock.findAll(raw)) {
+            val id = m.groupValues[1].toIntOrNull() ?: continue
+            if (id !in allowedIds || id in out) continue // 幻觉 id / 重复块：先到生效
+            val plan = runCatching { NoteTaggedParser.parse(m.groupValues[2]) }.getOrNull() ?: continue
+            out[id] = plan
+        }
+        // 截断容忍：最后一个 <单元> 的闭合标签缺失（输出撞 max_tokens 被切断）时，
+        // 把它开标签之后的内容当未闭合单元解析——单单元路径的 <讲解> 兜底同思路
+        val lastOpen = unitOpen.findAll(raw).lastOrNull()
+        if (lastOpen != null) {
+            val id = lastOpen.groupValues[1].toIntOrNull()
+            val tail = raw.substring(lastOpen.range.last + 1)
+            if (id != null && id in allowedIds && id !in out && "</单元>" !in tail) {
+                NoteTaggedParser.parse(tail)?.let { out[id] = it }
+            }
+        }
+        return out
     }
 }
 

@@ -167,7 +167,12 @@ private fun AiLogCard(s: AiLogSession, nowMs: Long) {
     var expanded by remember { mutableStateOf(false) }
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        // 系统提示条（渠道熔断/整批停止）用错误容器底色：一眼看出「是它自己停的」
+        color = if (s.isNotice) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+        },
         modifier = Modifier
             .fillMaxWidth()
             .clickable { expanded = !expanded },
@@ -181,10 +186,10 @@ private fun AiLogCard(s: AiLogSession, nowMs: Long) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                StateBadge(s.state)
+                StateBadge(s.state, notice = s.isNotice)
             }
             Text(
-                "${s.model} · ${timeLabel(s.startMs)}",
+                if (s.model.isBlank()) timeLabel(s.startMs) else "${s.model} · ${timeLabel(s.startMs)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -231,12 +236,12 @@ private fun AiLogCard(s: AiLogSession, nowMs: Long) {
 }
 
 @Composable
-private fun StateBadge(state: AiLogState) {
+private fun StateBadge(state: AiLogState, notice: Boolean = false) {
     val (label, color) = when (state) {
         AiLogState.QUEUED -> "已提交" to MaterialTheme.colorScheme.tertiary
         AiLogState.STREAMING -> "输出中" to MaterialTheme.colorScheme.primary
         AiLogState.DONE -> "完成" to MaterialTheme.colorScheme.primary
-        AiLogState.ERROR -> "失败" to MaterialTheme.colorScheme.error
+        AiLogState.ERROR -> (if (notice) "已停止" else "失败") to MaterialTheme.colorScheme.error
         AiLogState.CANCELLED -> "已取消" to MaterialTheme.colorScheme.onSurfaceVariant
     }
     Surface(shape = MaterialTheme.shapes.small, color = color.copy(alpha = 0.12f)) {
@@ -294,7 +299,8 @@ private fun statsLine(s: AiLogSession, nowMs: Long): String = when (s.state) {
         }
         parts.joinToString(" · ")
     }
-    AiLogState.ERROR -> "失败：${s.error ?: "未知错误"}"
+    // 提示条不是一次失败：正文直接给出「为什么停、该怎么做」，不加「失败：」前缀
+    AiLogState.ERROR -> if (s.isNotice) s.error ?: "已停止" else "失败：${s.error ?: "未知错误"}"
     AiLogState.CANCELLED -> "已取消（已出 ${s.chars} 字）"
 }
 

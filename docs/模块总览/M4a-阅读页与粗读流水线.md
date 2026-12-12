@@ -26,7 +26,7 @@
 | 操作条七态（已并入 ChapterToolsRow） | 进行中（进度条+停止）/ 中断（消息+从断点继续+全部重读）/ 成功（消息+标记读完；degraded 时加"重试归并"）/ 失败（重试；keyIssue 时加"去设置"）/ 待归并（全标注+无 gist→"完成归并"）/ 未开始（"开始粗读"）/ 部分标注（数据推导断点入口，进程重启后仍可用）——P7 起以 chips+状态行形态呈现，状态逻辑不变 |
 | force 二次确认 | 所有"重读/全部重读"先弹确认框（"覆盖现有标注"），确认后才 force=true——防误触覆盖 |
 | 确定性分块 | RoughReadChunks：8000 字 + 40 段双上限、段不跨块、超长段独立成块不丢弃；同输入同划分（断点续跑前提） |
-| 逐块粗读 | prompt 三占位符（block_pos/block_total/unit_budget）+ user 消息每段截 200 字；块级重试 3 次，401/403/404 直断不重试；块完成即落库（断点） |
+| 逐块粗读 | prompt 三占位符（block_pos/block_total/unit_budget）+ user 消息每段截 200 字；块级重试 3 次，`AiException.retryable=false`（鉴权/额度耗尽）直断不重试；**退避可被渠道熔断提前唤醒**（2026-12-11：`AiChannelBreaker` 判死即整批停，不再各 lane 傻等 30/60/120 秒）；块完成即落库（断点） |
 | 解析容错 | PlanParser：action 归一化→越界 id 丢弃→group 连续+2~3 段校验（违者降级 explain）→重复 id 后到生效→缺标>30% 抛异常计入块失败；LenientInt：null/非法 id → -1（幻觉条目静默丢弃，不撞真实 idx=0） |
 | 归并 | 单块章直用块 gist（不发归并调用，省额度）；多块一次归并（temp 0.2 / maxTokens 800）；失败降级三态：非 force+旧 gist 非空→保留旧值 / 首块 gist 可用→写降级值 / 无可写→维持空；完成态可用"重试归并"（mergeOnly 只跑归并） |
 | 全局互斥 | RoughReadRunner 由 StudyApp 持单例：start 前 cancel 旧 job（同时只允许一章粗读），返回书架粗读不中断（后台继续落库）；状态 StateFlow 五态（Idle/Running/Succeeded/Interrupted/Failed） |
@@ -159,4 +159,4 @@ test/.../FingerTraceGateTest.kt    8 例（指读闸门：点按低于阈值不�
 
 ## 最后更新
 
-2026-12-11 · 第 4 期后台保活与跨页听书接线：`AiTaskRunner`/`BookAnalysisRunner`/`ChapterAnalysisRunner`/`ChapterListScreen` 接入 `dataSync` 前台服务保活；`ReadScreen`/`ReadViewModel` 委托 `StudyApp.ttsController` 实现离页不停播、跨章标牌与章尾自动连播下一章。
+2026-12-11 · **渠道熔断接入粗读**：块级重试改走 `AiException.retryable`（402/429-quota 直断），退避可被 `AiChannelBreaker` 提前唤醒，熔断后不再领新块；归并步骤熔断时直接进降级（保留旧 gist 与块成果）。同日更早：第 4 期后台保活与跨页听书接线——`AiTaskRunner`/`BookAnalysisRunner`/`ChapterAnalysisRunner`/`ChapterListScreen` 接入 `dataSync` 前台服务保活；`ReadScreen`/`ReadViewModel` 委托 `StudyApp.ttsController` 实现离页不停播、跨章标牌与章尾自动连播下一章。

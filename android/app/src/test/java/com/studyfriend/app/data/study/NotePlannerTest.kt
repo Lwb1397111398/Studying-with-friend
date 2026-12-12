@@ -4,6 +4,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.ai.AiException
+import com.studyfriend.app.data.ai.AiFailKind
 import com.studyfriend.app.data.ai.ChatRequest
 import com.studyfriend.app.data.ai.FakeSecretStore
 import com.studyfriend.app.data.db.BookEntity
@@ -79,10 +80,15 @@ class NotePlannerTest {
             seedMainProfile("https://api.test/v1", "test-model", 0.3, "sk-test")
         }
 
-    private fun planner(db: StudyDatabase, fn: ChatTextFn) = NotePlanner(
+    /**
+     * 本类**全体用例都固定 batch=1**（批次化之前的逐单元口径）：2026-12-12 请求合并
+     * 把默认批大小改成 3 之后，这些断言（"2 单元 = 2 次调用"）语义仍是逐单元，必须显式锁住；
+     * 批路径的用例在 [NotePlannerBatchTest]。
+     */
+    private fun planner(db: StudyDatabase, fn: ChatTextFn, batch: Int = 1) = NotePlanner(
         db = db,
         context = ApplicationProvider.getApplicationContext(),
-        settings = runBlocking { settings(db) },
+        settings = runBlocking { settings(db).apply { saveAiNoteBatch(batch) } },
         chatTextFn = fn,
     )
 
@@ -285,6 +291,32 @@ class NotePlannerTest {
         assertEquals(1, outcome.interruptedAtUnit)
         // 401 每单元只打 1 次（不重试）；2 路并发下两单元各打一次才观察到中断、即停
         assertEquals(2, fake.noteCalls)
+        db.close()
+    }
+
+    // ---------- 6b. 额度耗尽：一次即熔断整批（2026-12-11 老板诉求「别一直重试，赶紧停」） ----------
+
+    @Test
+    fun batch_quotaExhaustedTripsWholeBatchImmediately() = runBlocking {
+        val db = db()
+        val fake = FakeChat()
+        fake.onNote = { _, _ ->
+            throw AiException("账户额度已耗尽，请充值或切换渠道后重试", 429, AiFailKind.QUOTA)
+        }
+        val ch = seed(
+            db,
+            (0..5).map { Triple(it, "EXPLAIN", null as Long?) },
+        )
+
+        val outcome = planner(db, fake).run(ch)
+
+        assertEquals(1, outcome.interruptedAtUnit)
+        assertTrue(
+            "中断原因要直接告诉老板怎么办，实际：${outcome.interruptedReason}",
+            outcome.interruptedReason!!.contains("切换渠道"),
+        )
+        // 逐单元 ×3 重试是 18 次；熔断后最多撞满第一波在途（默认 3 并发）
+        assertTrue("额度耗尽不该逐单元重试，实际打了 ${fake.noteCalls} 次", fake.noteCalls <= 3)
         db.close()
     }
 

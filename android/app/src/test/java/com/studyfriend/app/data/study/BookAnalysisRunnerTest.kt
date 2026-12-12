@@ -123,6 +123,9 @@ class BookAnalysisRunnerTest {
     private suspend fun settingsWithKey(db: StudyDatabase): SettingsRepository =
         SettingsRepository(db, FakeSecretStore()).apply {
             seedMainProfile("https://api.test/v1", "test-model", 0.3, "sk-test")
+            // 2026-12-12 批次化：本用例按逐单元口径断言（N 单元 = N 次讲解调用），显式锁 1；
+            // 批路径自身由 NotePlannerBatchTest 覆盖
+            saveAiNoteBatch(1)
         }
 
     /** 建书 + 若干正文章（默认 2 章，每章 2 段短文 → 单块、无归并）+ 目录/参考文献章 */

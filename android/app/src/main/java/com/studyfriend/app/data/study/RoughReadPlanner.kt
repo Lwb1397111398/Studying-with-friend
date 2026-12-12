@@ -180,7 +180,8 @@ class RoughReadPlanner(
                 coroutineScope {
                     repeat(minOf(aiGate.max, blocks.size)) {
                         launch {
-                            while (interrupt.get() == null) {
+                            // 熔断（渠道限流/额度耗尽）后不再领新块：整批立刻停，老板好切渠道
+                            while (interrupt.get() == null && !aiGate.breaker.isBlocked) {
                                 val bi = nextIdx.getAndIncrement()
                                 if (bi >= blocks.size) return@launch
                                 coroutineContext.ensureActive()
@@ -313,14 +314,16 @@ class RoughReadPlanner(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AiException) {
-                if (e.httpCode in UNRETRYABLE) throw e // 401/403/404：重试白打请求，直接中断
+                // 401/402/403/404 与额度耗尽：重试必撞同一面墙，直接中断（kind 由 AiClient 判定）
+                if (!e.retryable) throw e
                 lastError = e
             } catch (e: PlannerException) {
                 lastError = e
             } catch (e: Exception) {
                 lastError = e
             }
-            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt) // 末次失败不再等
+            // 退避可被熔断提前唤醒：别让 10 个 lane 各等满 30/60/120 秒再撞
+            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt, aiGate.breaker) // 末次失败不再等
         }
         throw lastError ?: PlannerException("本块执行失败")
     }
@@ -450,11 +453,12 @@ class RoughReadPlanner(
                 throw e
             } catch (e: AiException) {
                 lastError = e
-                if (e.httpCode in UNRETRYABLE) break // 401/403/404 重试必败，直接进降级分支
+                if (!e.retryable) break // 鉴权/额度耗尽：重试必败，直接进降级分支
             } catch (e: Exception) {
                 lastError = e
             }
-            if (attempt < ATTEMPTS - 1) plannerBackoff(lastError, attempt)
+            // 归并失败不影响块成果，所以熔断时不等退避档位，直接进降级分支（旧 gist 保留）
+            if (attempt < ATTEMPTS - 1 && aiGate.breaker.awaitTrip(backoffDelayMs(lastError, attempt))) break
         }
 
         // 归并失败：非 force 且旧 gist 非空 → 保留旧值；否则（force 重标注 / 首次）写降级新值
@@ -492,7 +496,7 @@ class RoughReadPlanner(
         const val PROMPT_MERGE = "rough_read_merge"
         // ATTEMPTS=3 × chatJson 内部 JSON 解析失败重试 1 次 = 最坏 6 请求/块（额度放大上限，计划 §7）
         const val ATTEMPTS = 3 // 首次 + 2 次重试
-        val UNRETRYABLE = setOf(401, 403, 404)
+        // 旧口径（401/403/404）已由 AiException.retryable 统一收口：额度耗尽一并不重试
 
         // 批D：分类用段落采样——长段取头 150 + 尾 50。教材核心结论常在段落中后部，
         // 单取前 200 字会把长段误判 skip，讲解覆盖从源头受损；≤200 字全发不失真

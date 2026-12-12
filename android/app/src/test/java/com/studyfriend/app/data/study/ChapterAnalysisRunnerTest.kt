@@ -17,6 +17,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -80,10 +83,20 @@ class ChapterAnalysisRunnerTest {
         override suspend fun invoke(req: ChatRequest, onDelta: (String) -> Unit): String = when (req.source) {
             "段落讲解" -> {
                 notes.incrementAndGet()
-                buildString {
+                val one = buildString {
                     append("<标题>讲解</标题>\n")
                     append("<讲解>大白话讲解〔p0〕</讲解>\n")
                     append("<要点>\n- 要点一\n</要点>\n")
+                }
+                // 批次化（2026-12-12）：system 带批说明时按输入 units 数量回同样多个 <单元>
+                if (!req.messages.first().content.contains("本次一次性发给你多个讲解单元")) {
+                    one
+                } else {
+                    val n = Json.parseToJsonElement(req.messages.last().content)
+                        .jsonObject["units"]!!.jsonArray.size
+                    buildString {
+                        for (i in 0 until n) append("<单元 id=\"$i\">\n").append(one).append("</单元>\n")
+                    }
                 }
             }
             "章末总结" -> {
@@ -102,9 +115,12 @@ class ChapterAnalysisRunnerTest {
         }
     }
 
-    private suspend fun settingsWithKey(db: StudyDatabase): SettingsRepository =
+    private suspend fun settingsWithKey(db: StudyDatabase, batch: Int = 1): SettingsRepository =
         SettingsRepository(db, FakeSecretStore()).apply {
             seedMainProfile("https://api.test/v1", "test-model", 0.3, "sk-test")
+            // 2026-12-12 批次化：本类用例默认按逐单元口径断言（N 单元 = N 次讲解调用），显式锁 1；
+            // 批路径的默认设置端到端由 runChapter_defaultBatchSizePacksUnits 覆盖
+            saveAiNoteBatch(batch)
         }
 
     /** 建书 + 单正文章；withBody=false 时章无段落（空章尽力而为例） */
@@ -170,6 +186,28 @@ class ChapterAnalysisRunnerTest {
         val asset = db.chapterAssetDao().byChapter(chapterId)
         assertNotNull(asset)
         assertTrue(SummaryPlanner.hasCurrentSummary(asset))
+    }
+
+    // ---------- 1b. 默认批大小（2026-12-12 请求合并）：2 个单元一次发完 ----------
+
+    @Test
+    fun runChapter_defaultBatchSizePacksUnitsIntoOneRequest() = runBlocking {
+        val db = db()
+        val json = FakeJson()
+        val text = FakeText()
+        // 不动批大小（设置页默认 3）：验证真机默认配置下端到端可用，且讲解只发 1 次
+        val r = runner(db, json, text, settingsWithKey(db, batch = com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_DEFAULT))
+        val (_, chapterId) = seedBook(db)
+
+        r.start(chapterId)
+        val done = withTimeout(30_000) {
+            r.state.first { it is ChapterAnalysisState.Succeeded }
+        } as ChapterAnalysisState.Succeeded
+
+        assertTrue("默认批大小下三件套仍要全部完成：${done.message}", done.message.contains("已全部完成"))
+        assertEquals("2 个讲解单元默认批 3 → 一次请求", 1, text.noteCalls)
+        assertEquals(1, text.summaryCalls)
+        assertEquals(2, db.paraNoteDao().byChapterOnce(chapterId).size)
     }
 
     // ---------- 2. 全部完成后再点：缓存全命中零调用 ----------

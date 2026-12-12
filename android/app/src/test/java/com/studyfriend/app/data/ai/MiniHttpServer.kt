@@ -24,6 +24,20 @@ class MiniResponse(private val raw: OutputStream) {
         raw.flush()
     }
 
+    /**
+     * 非 2xx 响应 + JSON body（2026-12-11）：429 既可能是限流也可能是额度耗尽，
+     * 分类靠响应体区分，测试必须能把 body 递出来。
+     */
+    fun errorBody(code: Int, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        raw.write(
+            ("HTTP/1.0 $code Error\r\nConnection: close\r\nContent-Type: application/json\r\n" +
+                "Content-Length: ${bytes.size}\r\n\r\n").toByteArray(),
+        )
+        raw.write(bytes)
+        raw.flush()
+    }
+
     /** SSE：每块包成 data: 行（引号/反斜杠转义）；[done]=是否补 [DONE]（错测中转不发 [DONE] 的兼容模式） */
     fun sse(chunks: List<String>, done: Boolean = true) {
         raw.write("HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n".toByteArray())

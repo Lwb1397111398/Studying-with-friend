@@ -1,6 +1,7 @@
 package com.studyfriend.app.data
 
 import androidx.room.withTransaction
+import com.studyfriend.app.data.ai.AiBudgets
 import com.studyfriend.app.data.ai.AiConcurrency
 import com.studyfriend.app.data.ai.SecretCrypto
 import com.studyfriend.app.data.ai.SecretCryptoException
@@ -310,6 +311,19 @@ class SettingsRepository(
     suspend fun saveAiMaxConcurrency(n: Int) {
         if (n !in AiConcurrency.MIN..AiConcurrency.MAX) return
         db.settingDao().upsert(SettingEntity(KEY_AI_CONCURRENCY, n.toString()))
+    }
+
+    // ---- 讲解批大小（2026-12-12 请求合并批次化）：一次 AI 请求打包几个讲解单元，
+    // ---- 1 = 关闭批次化（逐单元，旧行为）。只影响"怎么发"，不影响产物规格 ----
+
+    suspend fun aiNoteBatch(): Int =
+        db.settingDao().get(KEY_NOTE_BATCH)?.value?.toIntOrNull()
+            ?.takeIf { it in AiBudgets.NOTE_BATCH_MIN..AiBudgets.NOTE_BATCH_MAX }
+            ?: AiBudgets.NOTE_BATCH_DEFAULT
+
+    suspend fun saveAiNoteBatch(n: Int) {
+        if (n !in AiBudgets.NOTE_BATCH_MIN..AiBudgets.NOTE_BATCH_MAX) return
+        db.settingDao().upsert(SettingEntity(KEY_NOTE_BATCH, n.toString()))
     }
 
     // ---- 阅读字号/行距（功能补齐轮）：无级字号 14..30sp（旧四档 16/18/20/22 天然兼容），
@@ -709,6 +723,8 @@ class SettingsRepository(
         const val KEY_VISION_ENABLED = "vision_enabled"
         // AI 最大并发（2026-12-11）：可并发批量任务的在途请求上限（1..10，默认 3）
         const val KEY_AI_CONCURRENCY = "ai_max_concurrency"
+        // 讲解批大小（2026-12-12 请求合并批次化）：一次请求打包几个讲解单元（1..8，默认 3；1=旧行为）
+        const val KEY_NOTE_BATCH = "note_batch_size"
         const val KEY_VISION_MODEL = "vision_model"
         const val KEY_VISION_BASE = "vision_base"
         const val KEY_VISION_KEY_ENC = "vision_key_enc"

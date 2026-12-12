@@ -48,6 +48,8 @@ data class AiLogSession(
     val completionTokens: Int = 0,
     val totalTokens: Int = 0,
     val costCny: Double = 0.0,
+    /** 系统提示条（非一次请求）：渠道熔断/整批主动停止等结论性事件，UI 特殊渲染 */
+    val isNotice: Boolean = false,
 )
 
 data class TokenUsage(
@@ -132,6 +134,31 @@ object AiLogBus {
             totalTokens = usage.totalTokens,
             costCny = usage.costCny,
         )
+    }
+
+    /**
+     * 系统提示条（2026-12-11）：不是一次 AI 请求，而是「本批任务被主动停了」这类
+     * 结论性事件（如渠道熔断）。插在日志流最上方，老板打开日志一眼能看到「是系统
+     * 自己及时停了」，而不是对着一片红色失败猜发生了什么。
+     */
+    fun notice(message: String) = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        val id = nextId++
+        sessions.add(
+            0,
+            AiLogSession(
+                id = id,
+                source = "已自动停止",
+                model = "",
+                state = AiLogState.ERROR,
+                startMs = now,
+                endMs = now,
+                error = message,
+                isNotice = true,
+            ),
+        )
+        trimLocked()
+        publishLocked()
     }
 
     /** 终态：error=null 完成；否则失败。终态幂等（重复 finish/cancel 不改账） */

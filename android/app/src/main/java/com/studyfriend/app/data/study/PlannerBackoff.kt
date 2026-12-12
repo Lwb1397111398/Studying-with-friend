@@ -1,5 +1,6 @@
 package com.studyfriend.app.data.study
 
+import com.studyfriend.app.data.ai.AiChannelBreaker
 import com.studyfriend.app.data.ai.AiException
 import kotlinx.coroutines.delay
 
@@ -15,9 +16,25 @@ internal fun backoffDelayMs(lastError: Exception?, attempt: Int): Long =
         2_000L
     }
 
-/** 重试前退避。[attempt]=当前是第几次重试前的等待（0 起） */
-internal suspend fun plannerBackoff(lastError: Exception?, attempt: Int = 0) {
-    delay(backoffDelayMs(lastError, attempt))
+/**
+ * 重试前退避。[attempt]=当前是第几次重试前的等待（0 起）。
+ *
+ * 传了 [breaker] 时退避是「可被熔断提前唤醒」的（2026-12-11）：高并发下整批都在等
+ * 30/60/120 秒，只要有一处判定渠道不可用，等待中的 lane 立刻醒来退出，不再傻等到点
+ * 再撞一次墙。醒来后 [AiChannelBreaker.throwIfBlocked] 抛人话异常（额度/限流不可重试）。
+ */
+internal suspend fun plannerBackoff(
+    lastError: Exception?,
+    attempt: Int = 0,
+    breaker: AiChannelBreaker? = null,
+) {
+    val ms = backoffDelayMs(lastError, attempt)
+    if (breaker == null) {
+        delay(ms)
+        return
+    }
+    breaker.awaitTrip(ms)
+    breaker.throwIfBlocked()
 }
 
 /** 流式 partial 的发射间隔：攒增量至多每 100ms 发一次状态。

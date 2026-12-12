@@ -18,16 +18,35 @@ import kotlinx.coroutines.sync.Semaphore
  *
  * 许可只在「一次 AI 请求」期间持有：重试退避（plannerBackoff）在许可外等，
  * 一次失败不会把别处的许可一起拖住。
+ *
+ * 熔断（2026-12-11）：同一个池也是同一个 [breaker] 的作用范围——高并发下只要判定
+ * 渠道限流/额度耗尽，整批任务（不分章、不分单元）立刻停发。熔断器在这里而不是在
+ * 各 Planner 里，正是为了让「十章并行」共用同一份判定。
  */
-class AiConcurrency(val max: Int) {
+class AiConcurrency(
+    val max: Int,
+    val breaker: AiChannelBreaker = AiChannelBreaker(),
+) {
 
     private val permits = Semaphore(max.coerceIn(MIN, MAX))
 
-    /** 在许可内执行一次 AI 调用；拿到许可前挂起排队，取消安全（不会漏还许可） */
+    /**
+     * 在许可内执行一次 AI 调用；拿到许可前挂起排队，取消安全（不会漏还许可）。
+     * - 已熔断：连队都不排，直接抛（继续排队只是让老板多等 10 分钟才看到失败）
+     * - 排队期间被熔断：拿到许可后立刻放出，不白打这一次请求
+     * - 失败上报给共享熔断器：一个 lane 撞墙，其他 lane 在退避等待中会被同步唤醒
+     */
     suspend fun <T> withSlot(block: suspend () -> T): T {
+        breaker.throwIfBlocked()
         permits.acquire()
         try {
-            return block()
+            breaker.throwIfBlocked()
+            val result = block()
+            breaker.onSuccess()
+            return result
+        } catch (e: AiException) {
+            breaker.report(e)
+            throw e
         } finally {
             permits.release()
         }

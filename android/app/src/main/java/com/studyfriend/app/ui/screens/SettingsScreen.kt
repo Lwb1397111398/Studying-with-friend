@@ -281,8 +281,9 @@ fun SettingsScreen(
                             "全书一键分析、一章到底、单章讲解里同时跑几路 AI 请求。能并发的" +
                                 "（章与章、讲解单元、粗读块）按这个数来，只能串行的（一章内" +
                                 "粗读→讲解→总结、收尾全书总览）仍一步步来。调高更快，但更" +
-                                "容易撞服务商限流（撞到会自动退避重试，不会算失败）。1 = 全部" +
-                                "排队一个个跑。",
+                                "容易撞服务商限流——偶发限流会自动退避重试（不算失败）；要是" +
+                                "整条渠道连撞限流或额度耗尽，会立刻停掉整批任务并提示换渠道，" +
+                                "不会一直空转。1 = 全部排队一个个跑。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -302,6 +303,46 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = { vm.changeAiConcurrency(vm.aiConcurrency + 1) },
                             enabled = vm.aiConcurrency < com.studyfriend.app.data.ai.AiConcurrency.MAX,
+                            modifier = Modifier.size(36.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text("+") }
+                    }
+                }
+            }
+
+            // 讲解批大小（2026-12-12 请求合并批次化）：一次请求打包几个讲解单元
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("讲解批大小", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "生成段落讲解时，一次 AI 请求打包几段一起写。调大能少发请求、" +
+                                "更不容易撞服务商限流，但一次要写的内容变长，靠后的段落可能" +
+                                "不如单独写时细致。1 = 一段一段写（最稳，请求最多）。" +
+                                "改完只影响之后新生成的讲解，已有讲解卡不变。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = { vm.changeNoteBatch(vm.noteBatch - 1) },
+                            enabled = vm.noteBatch > com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_MIN,
+                            modifier = Modifier.size(36.dp),
+                            contentPadding = PaddingValues(0.dp),
+                        ) { Text("−") }
+                        Text(
+                            if (vm.noteBatch <= 1) "逐段" else "${vm.noteBatch} 段/批",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                        OutlinedButton(
+                            onClick = { vm.changeNoteBatch(vm.noteBatch + 1) },
+                            enabled = vm.noteBatch < com.studyfriend.app.data.ai.AiBudgets.NOTE_BATCH_MAX,
                             modifier = Modifier.size(36.dp),
                             contentPadding = PaddingValues(0.dp),
                         ) { Text("+") }
