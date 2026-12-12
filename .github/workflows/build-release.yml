@@ -38,12 +38,21 @@ jobs:
 
       # 2026-12-12：release 构建（R8 + 154MB 包体）在低内存下会长时间 GC 直至 runner 失联。
       # 先加 swap 兜底，再把堆从仓库默认（1.5G，为小内存本机调的）放大到 4G。
-      - name: 加 8G swap（防 R8 打包阶段被 OOM killer 杀掉）
+      # 注意：runner 镜像自带的 /swapfile 已在 swapon 状态，对同名文件 fallocate 会报
+      # "Text file busy"，所以用独立文件名；整段失败只告警、不阻断构建。
+      - name: 追加 4G swap（防 R8 打包阶段被 OOM killer 杀掉）
         run: |
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          free -h || true
+          sudo swapon --show || true
+          SWAP=/swapfile-ci
+          sudo swapoff "$SWAP" 2>/dev/null || true
+          sudo rm -f "$SWAP" 2>/dev/null || true
+          if sudo fallocate -l 4G "$SWAP" && sudo chmod 600 "$SWAP" \
+             && sudo mkswap "$SWAP" && sudo swapon "$SWAP"; then
+            echo "swap 已追加：$SWAP"
+          else
+            echo "::warning::swap 追加失败，仅靠 4G 堆继续构建"
+          fi
           free -h
 
       - name: 还原签名密钥（GitHub secret 注入；密钥本体已不入库）
