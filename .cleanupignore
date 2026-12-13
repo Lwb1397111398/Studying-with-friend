@@ -1,0 +1,9 @@
+# 老板 2026-12-13 确认保留的项目文件与历史设计案（避免重复进入待清理清单）
+android/gradlew # 老板 2026-12-13：主工程 Gradle 启动脚本（spike/pager-demo 亦有同款，主工程不可删）
+android/gradlew.bat # 老板 2026-12-13：主工程 Windows Gradle 脚本
+android/gradle/wrapper/gradle-wrapper.properties # 老板 2026-12-13：主工程 Gradle 包装器配置
+android/app/src/main/assets/mindmap/MindElixirFull.iife.js # 老板 2026-12-13：主工程导图运行库（spike/mindmap-perf 留档对照）
+android/app/src/main/res/mipmap-anydpi/ic_launcher.xml # 老板 2026-12-13：主应用图标清单（与 ic_launcher_round.xml 同内容）
+android/app/build/ # 老板 2026-12-13：Gradle 构建中间产物缓存
+docs/plans/ # 老板 2026-12-13：已入库历史设计方案与评审记录归档
+bookocr-kit/docs/plans/ # 老板 2026-12-13：bookocr-kit 已入库历史方案与评审归档
