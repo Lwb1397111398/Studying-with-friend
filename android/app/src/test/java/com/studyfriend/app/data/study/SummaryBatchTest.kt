@@ -224,4 +224,129 @@ class SummaryBatchTest {
         assertNull(db.chapterAssetDao().byChapter(chapters[1].id))
         db.close()
     }
+
+    @Test
+    fun parser_screenshotRepro_missingQuizCloseTagsStillParsesAllChapters() {
+        val raw = buildString {
+            append("<章节 id=\"0\">\n")
+            append(validSummaryBlock("第三章").removeSuffix("</自测>"))
+            append("</章节>\n")
+            append("<章节 id=\"1\">\n")
+            append(validSummaryBlock("第四章").removeSuffix("</自测>"))
+            append("</章节>")
+        }
+        val parsed = SummaryBatchParser.parse(raw, setOf(0, 1))
+        assertEquals(setOf(0, 1), parsed.keys)
+        assertTrue(parsed[0]!!.summaryMd.contains("第三章"))
+        assertTrue(parsed[1]!!.summaryMd.contains("第四章"))
+        assertEquals(1, parsed[0]!!.questions.size)
+        assertEquals(1, parsed[1]!!.questions.size)
+    }
+
+    @Test
+    fun parser_missingMiddleChapterCloseTagDoesNotBleed() {
+        val raw = buildString {
+            append("<章节 id=\"0\">\n").append(validSummaryBlock("第一章")).append("\n")
+            append("<章节 id=\"1\">\n").append(validSummaryBlock("第二章")).append("\n</章节>")
+        }
+        val parsed = SummaryBatchParser.parse(raw, setOf(0, 1))
+        assertEquals(setOf(0, 1), parsed.keys)
+        assertTrue(parsed[0]!!.summaryMd.contains("第一章"))
+        assertFalse(parsed[0]!!.summaryMd.contains("第二章"))
+        assertTrue(parsed[1]!!.summaryMd.contains("第二章"))
+    }
+
+    @Test
+    fun parser_oneBasedIdsRemapSafelyToZeroBased() {
+        val raw = buildString {
+            append("<章节 id=\"1\">\n").append(validSummaryBlock("第一章")).append("\n</章节>\n")
+            append("<章节 id=\"2\">\n").append(validSummaryBlock("第二章")).append("\n</章节>")
+        }
+        val parsed = SummaryBatchParser.parse(raw, setOf(0, 1))
+        assertEquals(setOf(0, 1), parsed.keys)
+        assertTrue(parsed[0]!!.summaryMd.contains("第一章"))
+        assertTrue(parsed[1]!!.summaryMd.contains("第二章"))
+    }
+
+    @Test
+    fun planner_fallsBackToSingleChapterWhenBatchParseRemainsEmpty() = runBlocking {
+        val db = db()
+        val (settings, chapters) = seedChapters(db, count = 2)
+        var batchCalls = 0
+        var singleCalls = 0
+        val planner = SummaryBatchPlanner(
+            db = db,
+            context = ApplicationProvider.getApplicationContext(),
+            settings = settings,
+            chatTextFn = object : ChatTextFn {
+                override suspend fun invoke(req: ChatRequest, onDelta: (String) -> Unit): String {
+                    return if (req.messages.first().content.contains("一次性发给你同一本书连续几章")) {
+                        batchCalls++
+                        "模型完全跑偏没按章节标签输出"
+                    } else {
+                        singleCalls++
+                        validSummaryBlock("单章兜底第${singleCalls}章")
+                    }
+                }
+            },
+        )
+
+        val out = planner.runBook(1L, chapters)
+        assertNull(out.interruptedReason)
+        assertFalse(out.paused)
+        assertEquals("合批首打+纠偏重试共 2 次", 2, batchCalls)
+        assertEquals("两轮皆空后逐章退回单章补跑", 2, singleCalls)
+        assertEquals(2, out.doneChapters)
+        for (c in chapters) {
+            assertNotNull(db.chapterAssetDao().byChapter(c.id))
+        }
+        db.close()
+    }
+
+    @Test
+    fun planner_pauseBeforeFallbackSkipsSingleChapterBackfill() = runBlocking {
+        val db = db()
+        val (settings, chapters) = seedChapters(db, count = 2)
+        val pause = AiPauseController()
+        val gate = AiConcurrency(1, pause = pause)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var batchCalls = 0
+        var singleCalls = 0
+
+        val planner = SummaryBatchPlanner(
+            db = db,
+            context = ApplicationProvider.getApplicationContext(),
+            settings = settings,
+            chatTextFn = object : ChatTextFn {
+                override suspend fun invoke(req: ChatRequest, onDelta: (String) -> Unit): String {
+                    return if (req.messages.first().content.contains("一次性发给你同一本书连续几章")) {
+                        batchCalls++
+                        if (batchCalls == 1) {
+                            entered.complete(Unit)
+                            release.await()
+                        }
+                        "格式彻底跑偏"
+                    } else {
+                        singleCalls++
+                        validSummaryBlock("不应补跑")
+                    }
+                }
+            },
+            gate = gate,
+        )
+
+        val deferred = async(Dispatchers.Default) { planner.runBook(1L, chapters) }
+        entered.await()
+        pause.requestPause()
+        release.complete(Unit)
+        val out = deferred.await()
+
+        assertTrue(out.paused)
+        assertEquals(1, batchCalls)
+        assertEquals("暂停后既不纠偏重打也不触发单章补跑", 0, singleCalls)
+        assertNull(db.chapterAssetDao().byChapter(chapters[0].id))
+        assertNull(db.chapterAssetDao().byChapter(chapters[1].id))
+        db.close()
+    }
 }

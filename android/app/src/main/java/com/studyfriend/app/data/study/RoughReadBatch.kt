@@ -96,30 +96,39 @@ internal fun batchRoughChapters(
 internal object RoughReadBatchParser {
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val chapterBlock = Regex(
-        """<章节\s*id\s*=\s*["']?(\d+)["']?\s*>(.*?)</章节>""",
-        RegexOption.DOT_MATCHES_ALL,
-    )
-    private val chapterOpen = Regex("""<章节\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+    private val chapterOpen = Regex("""<\s*章节\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+    private val chapterClose = Regex("""</\s*章节\s*>""")
 
     fun parse(
         raw: String,
         allowedIdxsByChapter: Map<Int, Set<Int>>,
     ): Map<Int, ParsedRoughChapter> {
+        val opens = chapterOpen.findAll(raw).toList()
+        if (opens.isEmpty()) return emptyMap()
+        val blocks = opens.mapIndexedNotNull { i, open ->
+            val rawId = open.groupValues[1].toIntOrNull() ?: return@mapIndexedNotNull null
+            val start = open.range.last + 1
+            val nextStart = if (i + 1 < opens.size) opens[i + 1].range.first else raw.length
+            val segment = raw.substring(start, nextStart)
+            val closeMatch = chapterClose.find(segment)
+            val inner = if (closeMatch != null) segment.substring(0, closeMatch.range.first) else segment
+            rawId to inner
+        }
+        val allowedIds = allowedIdxsByChapter.keys
+        val n = allowedIds.size
+        val rawIds = blocks.map { it.first }.toSet()
+        val shiftOneBased = n >= 2 &&
+            allowedIds == (0 until n).toSet() &&
+            0 !in rawIds &&
+            n in rawIds &&
+            rawIds.all { it in 1..n }
+
         val out = LinkedHashMap<Int, ParsedRoughChapter>()
-        for (m in chapterBlock.findAll(raw)) {
-            val id = m.groupValues[1].toIntOrNull() ?: continue
+        for ((rawId, inner) in blocks) {
+            val id = if (shiftOneBased) rawId - 1 else rawId
             val allowedIdxs = allowedIdxsByChapter[id] ?: continue
             if (id in out) continue
-            parseOne(m.groupValues[2], allowedIdxs)?.let { out[id] = it }
-        }
-        val lastOpen = chapterOpen.findAll(raw).lastOrNull()
-        if (lastOpen != null) {
-            val id = lastOpen.groupValues[1].toIntOrNull()
-            val tail = raw.substring(lastOpen.range.last + 1)
-            if (id != null && id in allowedIdxsByChapter && id !in out && "</章节>" !in tail) {
-                parseOne(tail, allowedIdxsByChapter.getValue(id))?.let { out[id] = it }
-            }
+            parseOne(inner, allowedIdxs)?.let { out[id] = it }
         }
         return out
     }

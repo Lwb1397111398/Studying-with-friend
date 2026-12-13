@@ -3,6 +3,7 @@ package com.studyfriend.app.ui
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.studyfriend.app.data.ai.AiLogBus
 import com.studyfriend.app.data.ai.AiLogSession
 import com.studyfriend.app.data.ai.AiLogState
 import com.studyfriend.app.ui.screens.AiLogCard
@@ -217,5 +218,28 @@ class AiLogScreenTest {
         compose.onNodeWithText("已暂停 · 在途内容已全部保存").assertExists()
         compose.onNodeWithText("继续全书分析《民法》").performClick()
         assertEquals(1, resumed)
+    }
+
+    @Test
+    fun truncatedBody_showsTailHintCollapsedAndFullOutputNoteExpanded() {
+        val tailText = "…" + "正".repeat(AiLogBus.TEXT_TAIL_MAX)
+        val totalChars = AiLogBus.TEXT_TAIL_MAX + 500
+        compose.setContent {
+            StudyFriendTheme {
+                AiLogCard(
+                    s = session(
+                        state = AiLogState.DONE,
+                        text = tailText,
+                        chars = totalChars,
+                        firstDeltaMs = 1_200L,
+                        endMs = 5_000L,
+                    ),
+                    nowMs = 6_000L,
+                )
+            }
+        }
+        compose.onNodeWithText("点开看已保留内容", substring = true).assertExists()
+        compose.onNodeWithText("点开看已保留内容", substring = true).performClick()
+        compose.onNodeWithText("实际输出完整未丢失", substring = true).assertExists()
     }
 }

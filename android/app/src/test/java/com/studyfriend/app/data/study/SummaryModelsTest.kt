@@ -80,6 +80,52 @@ class SummaryModelsTest {
         assertNull(TaggedBundleParser.parse(raw))
     }
 
+    @Test
+    fun parser_unclosedQuizTagAtEndOrBeforeChapterCloseStillParses() {
+        val rawAtEnd = legalRaw().replace("\n</自测>", "")
+        val b1 = TaggedBundleParser.parse(rawAtEnd)!!
+        assertEquals(2, b1.questions.size)
+
+        val rawBeforeChapterClose = legalRaw().replace("</自测>", "\n</章节>")
+        val b2 = TaggedBundleParser.parse(rawBeforeChapterClose)!!
+        assertEquals(2, b2.questions.size)
+        assertEquals("问1", b2.questions[0].q)
+    }
+
+    @Test
+    fun parser_unclosedMiddleTagFollowedByNextTagDoesNotBleed() {
+        val raw = legalRaw().replace("</串联>", "")
+        val b = TaggedBundleParser.parse(raw)!!
+        assertEquals("从胎儿到成年的一条成长线。", b.chainMd)
+        assertEquals(2, b.questions.size)
+    }
+
+    @Test
+    fun parser_quizWithProsePrefixAndBraceTextStillExtractsArray() {
+        val raw = legalRaw().replace(
+            legalQuizJson(),
+            "以下为自测题{共2题}，请核对：\n${legalQuizJson()}",
+        )
+        val b = TaggedBundleParser.parse(raw)!!
+        assertEquals(2, b.questions.size)
+        assertEquals("问2", b.questions[1].q)
+    }
+
+    @Test
+    fun parseWithReason_reportsSpecificMissingOrInvalidSection() {
+        val noQuiz = legalRaw().replace(Regex("<自测>[\\s\\S]*?</自测>"), "")
+        assertEquals("缺<自测>", TaggedBundleParser.parseWithReason(noQuiz).second)
+
+        val blankTree = legalRaw().replace("民事行为能力\n\t三档划分", "   ")
+        assertEquals("缺<导图>", TaggedBundleParser.parseWithReason(blankTree).second)
+
+        val emptyTree = legalRaw().replace("民事行为能力\n\t三档划分", "###")
+        assertEquals("<导图>无法解析为树", TaggedBundleParser.parseWithReason(emptyTree).second)
+
+        val badQuiz = legalRaw().replace(legalQuizJson(), "不是json")
+        assertEquals("<自测>JSON无有效题目", TaggedBundleParser.parseWithReason(badQuiz).second)
+    }
+
     // ---------- QuizCodec ----------
 
     @Test

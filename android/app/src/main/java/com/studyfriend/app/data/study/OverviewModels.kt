@@ -45,10 +45,19 @@ object OverviewCodec {
  */
 object OverviewParser {
 
+    private const val KNOWN_TAG_BOUNDARY = """</?\s*(?:总览|导图|主线)(?:\s|>)"""
+
     fun parse(raw: String): OverviewBundle? {
-        fun tag(name: String): String? =
-            Regex("<$name>\\s*(.*?)\\s*</$name>", RegexOption.DOT_MATCHES_ALL)
-                .find(raw)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        fun tag(name: String): String? {
+            val closed = Regex("""<\s*$name\s*>\s*(.*?)\s*</\s*$name\s*>""", RegexOption.DOT_MATCHES_ALL)
+                .find(raw)
+            if (closed != null) {
+                return closed.groupValues[1].trim().takeIf { it.isNotEmpty() }
+            }
+            val open = Regex("""<\s*$name\s*>\s*(.*?)(?=\s*(?:$KNOWN_TAG_BOUNDARY|\z))""", RegexOption.DOT_MATCHES_ALL)
+                .find(raw)
+            return open?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        }
 
         val overviewMd = tag("总览") ?: return null
         val treeText = tag("导图") ?: return null

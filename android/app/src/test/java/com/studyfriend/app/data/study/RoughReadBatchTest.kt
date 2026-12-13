@@ -97,6 +97,29 @@ class RoughReadBatchTest {
         assertEquals("第2章大意", parsed[2]!!.plan.gist)
     }
 
+    @Test
+    fun parser_missingMiddleCloseTagAndOneBasedIdsAccepted() {
+        val valid0 = """{"gist":"第0章","key_terms":[],"paragraphs":[{"id":0,"action":"explain","why":"要"}]}"""
+        val valid1 = """{"gist":"第1章","key_terms":[],"paragraphs":[{"id":0,"action":"skip"}]}"""
+        val rawMissingClose = "<章节 id=\"0\">\n$valid0\n<章节 id=\"1\">\n$valid1\n</章节>"
+        val out1 = RoughReadBatchParser.parse(
+            rawMissingClose,
+            allowedIdxsByChapter = mapOf(0 to setOf(0), 1 to setOf(0)),
+        )
+        assertEquals(setOf(0, 1), out1.keys)
+        assertEquals("第0章", out1[0]!!.plan.gist)
+        assertEquals("第1章", out1[1]!!.plan.gist)
+
+        val rawOneBased = "<章节 id=\"1\">\n$valid0\n</章节>\n<章节 id=\"2\">\n$valid1\n</章节>"
+        val out2 = RoughReadBatchParser.parse(
+            rawOneBased,
+            allowedIdxsByChapter = mapOf(0 to setOf(0), 1 to setOf(0)),
+        )
+        assertEquals(setOf(0, 1), out2.keys)
+        assertEquals("第0章", out2[0]!!.plan.gist)
+        assertEquals("第1章", out2[1]!!.plan.gist)
+    }
+
     // ---------- 2. 端到端合批执行 + 缺章补跑 + 暂停 ----------
 
     private suspend fun seedBook(db: StudyDatabase, count: Int = 3): Pair<SettingsRepository, List<ChapterEntity>> {

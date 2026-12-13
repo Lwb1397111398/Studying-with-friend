@@ -143,16 +143,22 @@ object NoteParser {
  */
 object NoteTaggedParser {
 
-    fun parse(raw: String): NotePlan? {
-        fun tag(name: String): String? =
-            Regex("<$name>\\s*(.*?)\\s*</$name>", RegexOption.DOT_MATCHES_ALL)
-                .find(raw)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+    private const val KNOWN_TAG_BOUNDARY = """</?\s*(?:标题|讲解|类比|要点|钩子|自测|单元)(?:\s|>)"""
 
-        // 截断容忍：闭合标签缺失时兜底取开标签之后的内容（仅对必需的 <讲解>）
-        val friendly = tag("讲解")
-            ?: Regex("<讲解>\\s*(.+)$", RegexOption.DOT_MATCHES_ALL)
-                .find(raw)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return null
+    fun parse(raw: String): NotePlan? {
+        fun tag(name: String): String? {
+            val closed = Regex("""<\s*$name\s*>\s*(.*?)\s*</\s*$name\s*>""", RegexOption.DOT_MATCHES_ALL)
+                .find(raw)
+            if (closed != null) {
+                return closed.groupValues[1].trim().takeIf { it.isNotEmpty() }
+            }
+            val open = Regex("""<\s*$name\s*>\s*(.*?)(?=\s*(?:$KNOWN_TAG_BOUNDARY|\z))""", RegexOption.DOT_MATCHES_ALL)
+                .find(raw)
+            return open?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        // 截断容忍：闭合标签缺失时兜底取开标签之后到下一个已知标签或末尾的内容（仅对必需的 <讲解>）
+        val friendly = tag("讲解") ?: return null
 
         return NotePlan(
             title = tag("标题").orEmpty(),
@@ -211,33 +217,39 @@ object NoteTaggedParser {
  */
 object NoteBatchParser {
 
-    private val unitBlock = Regex(
-        """<单元\s*id\s*=\s*["']?(\d+)["']?\s*>(.*?)</单元>""",
-        RegexOption.DOT_MATCHES_ALL,
-    )
-    private val unitOpen = Regex("""<单元\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+    private val unitOpen = Regex("""<\s*单元\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+    private val unitClose = Regex("""</\s*单元\s*>""")
 
     /**
      * @param allowedIds 本批实际发出去的单元编号（批内下标）——白名单外的一律当幻觉丢弃
      * @return 编号 → 解析结果；缺的编号就是需要补跑的单元
      */
     fun parse(raw: String, allowedIds: Set<Int>): Map<Int, NotePlan> {
-        val out = LinkedHashMap<Int, NotePlan>()
-        for (m in unitBlock.findAll(raw)) {
-            val id = m.groupValues[1].toIntOrNull() ?: continue
-            if (id !in allowedIds || id in out) continue // 幻觉 id / 重复块：先到生效
-            val plan = runCatching { NoteTaggedParser.parse(m.groupValues[2]) }.getOrNull() ?: continue
-            out[id] = plan
+        val opens = unitOpen.findAll(raw).toList()
+        if (opens.isEmpty()) return emptyMap()
+        val blocks = opens.mapIndexedNotNull { i, open ->
+            val rawId = open.groupValues[1].toIntOrNull() ?: return@mapIndexedNotNull null
+            val start = open.range.last + 1
+            val nextStart = if (i + 1 < opens.size) opens[i + 1].range.first else raw.length
+            val segment = raw.substring(start, nextStart)
+            val closeMatch = unitClose.find(segment)
+            val inner = if (closeMatch != null) segment.substring(0, closeMatch.range.first) else segment
+            rawId to inner
         }
-        // 截断容忍：最后一个 <单元> 的闭合标签缺失（输出撞 max_tokens 被切断）时，
-        // 把它开标签之后的内容当未闭合单元解析——单单元路径的 <讲解> 兜底同思路
-        val lastOpen = unitOpen.findAll(raw).lastOrNull()
-        if (lastOpen != null) {
-            val id = lastOpen.groupValues[1].toIntOrNull()
-            val tail = raw.substring(lastOpen.range.last + 1)
-            if (id != null && id in allowedIds && id !in out && "</单元>" !in tail) {
-                NoteTaggedParser.parse(tail)?.let { out[id] = it }
-            }
+        val n = allowedIds.size
+        val rawIds = blocks.map { it.first }.toSet()
+        val shiftOneBased = n >= 2 &&
+            allowedIds == (0 until n).toSet() &&
+            0 !in rawIds &&
+            n in rawIds &&
+            rawIds.all { it in 1..n }
+
+        val out = LinkedHashMap<Int, NotePlan>()
+        for ((rawId, inner) in blocks) {
+            val id = if (shiftOneBased) rawId - 1 else rawId
+            if (id !in allowedIds || id in out) continue // 幻觉 id / 重复块：先到生效
+            val plan = runCatching { NoteTaggedParser.parse(inner) }.getOrNull() ?: continue
+            out[id] = plan
         }
         return out
     }

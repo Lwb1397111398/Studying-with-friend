@@ -217,6 +217,19 @@ class NoteModelsTest {
         assertEquals("有问也有答", p.checkQuestions[0].q)
     }
 
+    @Test
+    fun tagged_unclosedQuizTagAtEndOrBeforeUnitCloseStillParsed() {
+        val rawAtEnd = "<讲解>主体</讲解>\n<自测>\n问: 题一\n答: 答一"
+        val p1 = NoteTaggedParser.parse(rawAtEnd)!!
+        assertEquals(1, p1.checkQuestions.size)
+        assertEquals("题一", p1.checkQuestions[0].q)
+
+        val rawBeforeUnitClose = "<讲解>主体</讲解>\n<自测>\n问: 题二\n答: 答二\n</单元>"
+        val p2 = NoteTaggedParser.parse(rawBeforeUnitClose)!!
+        assertEquals(1, p2.checkQuestions.size)
+        assertEquals("答二", p2.checkQuestions[0].a)
+    }
+
     // ---------- ParaIdsCodec ----------
 
     @Test

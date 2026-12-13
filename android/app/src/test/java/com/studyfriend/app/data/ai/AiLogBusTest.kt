@@ -71,6 +71,17 @@ class AiLogBusTest {
     }
 
     @Test
+    fun textTail_keepsSixThousandCharsIntactWithoutTruncation() {
+        val id = AiLogBus.begin("章末总结", "m")
+        val content = "文".repeat(6_000)
+        AiLogBus.delta(id, content)
+        val s = AiLogBus.snapshots.value[0]
+        assertEquals(6_000, s.chars)
+        assertEquals(6_000, s.text.length)
+        assertTrue(!s.text.startsWith("…"))
+    }
+
+    @Test
     fun textTail_truncatesKeepingTailWithEllipsis() {
         val id = AiLogBus.begin("粗读", "m")
         val long = "字".repeat(AiLogBus.TEXT_TAIL_MAX + 500)

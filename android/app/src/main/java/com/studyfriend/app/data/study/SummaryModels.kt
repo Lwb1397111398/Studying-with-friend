@@ -1,6 +1,7 @@
 package com.studyfriend.app.data.study
 
 import com.studyfriend.app.data.ai.AiBudgets
+import com.studyfriend.app.data.ai.JsonSlicer
 import com.studyfriend.app.data.db.ChapterAssetEntity
 import com.studyfriend.app.data.db.ParaMemoEntity
 import com.studyfriend.app.data.db.ParaNoteEntity
@@ -49,26 +50,54 @@ object QuizCodec {
 
 /**
  * 五标签提取（计划 M5 §2.2）：非贪婪 DOT_ALL 逐标签提取、允许乱序；
+ * 优先匹配成对闭合标签（闭合标签内为空白直接判无效），仅当闭合标签缺失时兜底截取到下一个已知标签或末尾；
  * 校验全过才返回（总结/记忆/串联非空 + 导图树可解析 + 自测 ≥1 题），任一不满足返回 null
  * ——整包成功才落库，不产残包。
  */
 object TaggedBundleParser {
 
-    fun parse(raw: String): SummaryBundle? {
-        fun tag(name: String): String? =
-            Regex("<$name>\\s*(.*?)\\s*</$name>", RegexOption.DOT_MATCHES_ALL)
-                .find(raw)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+    private const val KNOWN_TAG_BOUNDARY = """</?\s*(?:总结|导图|记忆思路|串联|自测|章节)(?:\s|>)"""
 
-        val summaryMd = tag("总结") ?: return null
-        val mindmapTree = tag("导图") ?: return null
-        val memoryMd = tag("记忆思路") ?: return null
-        val chainMd = tag("串联") ?: return null
-        val quizRaw = tag("自测") ?: return null
+    fun parse(raw: String): SummaryBundle? = parseWithReason(raw).first
 
-        if (TreeText.parse(mindmapTree).isEmpty()) return null
-        val questions = QuizCodec.decode(stripFence(quizRaw))
-        if (questions.isEmpty()) return null
-        return SummaryBundle(summaryMd, mindmapTree, memoryMd, chainMd, questions.take(5))
+    /** 带失败原因的五标签提取：供合批诊断日志与纠偏提示使用，不暴露书稿原文 */
+    internal fun parseWithReason(raw: String): Pair<SummaryBundle?, String?> {
+        val summaryMd = extractTag(raw, "总结") ?: return null to "缺<总结>"
+        val mindmapTree = extractTag(raw, "导图") ?: return null to "缺<导图>"
+        val memoryMd = extractTag(raw, "记忆思路") ?: return null to "缺<记忆思路>"
+        val chainMd = extractTag(raw, "串联") ?: return null to "缺<串联>"
+        val quizRaw = extractTag(raw, "自测") ?: return null to "缺<自测>"
+
+        if (TreeText.parse(mindmapTree).isEmpty()) return null to "<导图>无法解析为树"
+        val questions = decodeQuiz(quizRaw)
+        if (questions.isEmpty()) return null to "<自测>JSON无有效题目"
+        return SummaryBundle(summaryMd, mindmapTree, memoryMd, chainMd, questions.take(5)) to null
+    }
+
+    private fun extractTag(raw: String, name: String): String? {
+        val closed = Regex("""<\s*$name\s*>\s*(.*?)\s*</\s*$name\s*>""", RegexOption.DOT_MATCHES_ALL)
+            .find(raw)
+        if (closed != null) {
+            return closed.groupValues[1].trim().takeIf { it.isNotEmpty() }
+        }
+        val open = Regex("""<\s*$name\s*>\s*(.*?)(?=\s*(?:$KNOWN_TAG_BOUNDARY|\z))""", RegexOption.DOT_MATCHES_ALL)
+            .find(raw)
+        return open?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun decodeQuiz(quizRaw: String): List<QuizQuestion> {
+        val direct = QuizCodec.decode(stripFence(quizRaw))
+        if (direct.isNotEmpty()) return direct
+        val arrIdx = quizRaw.indexOf('[')
+        if (arrIdx >= 0) {
+            val slicedArr = runCatching { JsonSlicer.slice(quizRaw.substring(arrIdx)) }.getOrNull()
+            if (slicedArr != null) {
+                val fromArr = QuizCodec.decode(slicedArr)
+                if (fromArr.isNotEmpty()) return fromArr
+            }
+        }
+        val slicedAny = runCatching { JsonSlicer.slice(quizRaw) }.getOrNull() ?: return emptyList()
+        return QuizCodec.decode(slicedAny)
     }
 
     /** 剥 AI 可能包在自测 JSON 外的 markdown 围栏（```json ... ```，含单行无换行/语言名大写变体） */

@@ -40,6 +40,13 @@ class OverviewModelsTest {
         assertNull(OverviewParser.parse(raw))
     }
 
+    @Test
+    fun parse_unclosedMainlineTagAtEndStillParsed() {
+        val raw = legalRaw().replace("</主线>", "")
+        val b = OverviewParser.parse(raw)!!
+        assertTrue(b.mainlineMd.contains("一条线"))
+    }
+
     // ---------- OverviewCodec ----------
 
     @Test

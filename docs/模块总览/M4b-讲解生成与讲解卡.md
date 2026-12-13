@@ -12,7 +12,7 @@
 | join 模式自替换 | start 捕获旧 job → cancel → 新协程 `old?.join()` 后再 tryBegin——旧 job 的 finally gate.end() 必先于 join 返回，消除"cancel 异步、旧锁未释放、新任务假失败"竞态；stop() 只 cancel 不清 job 引用（供下次 join） |
 | 讲解单元枚举 | `enumerateUnits`：EXPLAIN 段→单段单元；GROUP 按 groupId 值聚合（与 M4a countUnits 口径一致），锚=组内 idx==groupId 成员、缺失（孤儿组员）回退组内最小 idx；组员<2 退化单段、>3 截前 3；SKIP/NONE/groupId null 不成单元 |
 | 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 分批 chat 文本流（**批次级 N 路并发**，N = 设置页「AI 最大并发」，1 = 全串联；单元级重试 3 次，`AiException.retryable=false` 的直断=鉴权/额度耗尽；退避可被渠道熔断提前唤醒）→ 标签解析 → 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
-| **跨章批次化（2026-12-12 请求合并与跨章拼批升级）** | 一次请求打包 1~10 个讲解单元（AI 页「讲解批大小」，默认 5，1 = 逐单元旧行为）。单章入口 `run()` 用 `units[]`；全书分析入口 `NotePlanner.runBook()` 把未缓存单元跨越章界混合凑批（同批跨多章时打包为 `{"chapters":[...]}`，单批唯一一章自动退回 `units[]`；输入字数上限 `NOTE_BATCH_CHARS_MAX = 80_000`）。批调用在学科化 `explain_note` 之后追加 `explain_note_batch.txt`（已消除"批大就少写细节"的减量表述）；`NoteBatchParser` 按整批序号捞取 `<单元 id="N">` 并按各单元所属章校验 `〔p编号〕` 白名单；**部分成功即落库**，缺单元退回单单元路径补跑；接入 `AiPauseController` 后暂停触发时跳过补跑并保住已落库卡片。 |
+| **跨章批次化（2026-12-12 请求合并与跨章拼批升级）** | 一次请求打包 1~10 个讲解单元（AI 页「讲解批大小」，默认 5，1 = 逐单元旧行为）。单章入口 `run()` 用 `units[]`；全书分析入口 `NotePlanner.runBook()` 把未缓存单元跨越章界混合凑批（同批跨多章时打包为 `{"chapters":[...]}`，单批唯一一章自动退回 `units[]`；输入字数上限 `NOTE_BATCH_CHARS_MAX = 80_000`）。批调用在学科化 `explain_note` 之后追加 `explain_note_batch.txt`（已消除"批大就少写细节"的减量表述）；`NoteBatchParser` 与 `NoteTaggedParser` 按开放式切片与已知标签界兜底捞取 `<单元 id="N">`（兼容漏写 `</自测>` 或中间 `</单元>` 及严格 1-based 编号自适配）并按各单元所属章校验 `〔p编号〕` 白名单；**部分成功即落库**，缺单元退回单单元路径补跑；接入 `AiPauseController` 后暂停触发时跳过补跑并保住已落库卡片。 |
 | 缓存判定 | paraIds 精确匹配 + promptVersion==NOTE_VERSION + friendly 非空三条件；版本过期/force 先删旧行再重生成，插入前再删一次防重 |
 | prompt 输入 | 章 gist/terms（按批或按分组只发一次）+ 组内 why（"；"连接）+ 前后段各 200 字 + 段落文本（每段 10000、合计 40000 封顶，批输入总字数 `NOTE_BATCH_CHARS_MAX = 80_000`）；temperature 0.5 / maxTokens = `AiBudgets.noteBatchTokens(批大小, 详略档)`（`OVERHEAD_TOKENS = 3_000`，上限 32768） |
 | 输出规整 | NoteParser：friendly 缺失按单元失败走重试；title 回退锚段前 16 字；analogy 80 / keyPoints 过滤截 5 条各 30 字 / memoryHook 40 / check_questions 过滤截 3（M5 自测卡输入） |
@@ -117,4 +117,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-12 · 讲解合批扩至跨章拼批与 1~10 单元上限：`NotePlanner.runBook()` 与统一并发池支持全书阶段把不足一批的多章剩余单元跨章凑批（`{"chapters":[...]}`）并按单元所属章隔离 `〔p编号〕` 校验；`NOTE_BATCH_MAX` 由 8 调至 10（默认 5）、`NOTE_BATCH_CHARS_MAX` 由 60000 提至 80000、`AiBudgets.OVERHEAD_TOKENS` 扩至 3000，`explain_note_batch.txt` 增补 `chapters[]` 说明并去除减量字样，`NoteRunner` 与补跑逻辑接入 `AiPauseController` 暂停信号，`NOTE_VERSION` 维持不变。
+2026-12-13 · 同步加固 `NoteTaggedParser` 与 `NoteBatchParser`：采用闭合优先 + 已知标签边界兜底（兼容漏写 `</自测>` 或中间 `</单元>`），并增加严格 1-based 单元编号自适配。

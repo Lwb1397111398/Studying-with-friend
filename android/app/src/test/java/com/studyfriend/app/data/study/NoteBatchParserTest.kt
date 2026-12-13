@@ -93,6 +93,21 @@ class NoteBatchParserTest {
         assertEquals(setOf(0), NoteBatchParser.parse(raw, setOf(0)).keys)
     }
 
+    @Test
+    fun parse_missingMiddleUnitCloseTagAndOneBasedIdsAccepted() {
+        val rawMissingClose = "<单元 id=\"0\">\n${noteTagged("讲解0")}\n<单元 id=\"1\">\n${noteTagged("讲解1")}\n</单元>"
+        val out1 = NoteBatchParser.parse(rawMissingClose, setOf(0, 1))
+        assertEquals(setOf(0, 1), out1.keys)
+        assertEquals("讲解0", out1[0]!!.friendly)
+        assertEquals("讲解1", out1[1]!!.friendly)
+
+        val rawOneBased = unit(1, "首卡") + unit(2, "次卡")
+        val out2 = NoteBatchParser.parse(rawOneBased, setOf(0, 1))
+        assertEquals(setOf(0, 1), out2.keys)
+        assertEquals("首卡", out2[0]!!.friendly)
+        assertEquals("次卡", out2[1]!!.friendly)
+    }
+
     // ---------- batchBy / batchUnits / promptChars ----------
 
     private fun para(idx: Int, textLen: Int = 20): ParagraphEntity = ParagraphEntity(

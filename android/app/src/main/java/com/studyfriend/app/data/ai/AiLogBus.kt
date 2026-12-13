@@ -246,8 +246,8 @@ object AiLogBus {
 
     private const val TAG = "AiCall"
 
-    /** 单条正文文本保留上限（尾部），防长输出撑爆重组 */
-    const val TEXT_TAIL_MAX = 3000
+    /** 单条正文文本保留上限（尾部）：放宽至 24,000 字以完整装下多章合批输出，同时防极端长输出撑爆重组 */
+    const val TEXT_TAIL_MAX = 24_000
 
     /** 保留条数上限：约等于一次「一键分析全书」的调用面，再早的没回看价值 */
     const val SESSIONS_MAX = 50

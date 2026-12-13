@@ -439,6 +439,8 @@ internal fun AiLogCard(s: AiLogSession, nowMs: Long) {
     val active = s.state == AiLogState.QUEUED || s.state == AiLogState.STREAMING
     val streaming = s.state == AiLogState.STREAMING
     val failed = s.state == AiLogState.ERROR
+    val isTruncated = s.chars > AiLogBus.TEXT_TAIL_MAX && s.text.startsWith("…")
+    val omittedChars = if (isTruncated) (s.chars - AiLogBus.TEXT_TAIL_MAX).coerceAtLeast(0) else 0
     val thinkingActive = s.thinkFirstMs != null && s.firstDeltaMs == null && active
     val thinkExpanded = thinkOverride ?: thinkingActive
     val thinkMs = s.thinkFirstMs?.let { start ->
@@ -521,6 +523,13 @@ internal fun AiLogCard(s: AiLogSession, nowMs: Long) {
             }
 
             if (s.text.isNotEmpty()) {
+                if (isTruncated && bodyExpanded) {
+                    Text(
+                        "日志仅保留末尾 ${AiLogBus.TEXT_TAIL_MAX} 字（前面 $omittedChars 字已省略显示，实际输出完整未丢失）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 StreamingBody(
                     text = s.text,
                     streaming = streaming,
@@ -537,7 +546,7 @@ internal fun AiLogCard(s: AiLogSession, nowMs: Long) {
 
             if (!bodyExpanded && s.text.length >= BODY_PREVIEW_CHARS) {
                 Text(
-                    "点开看全文",
+                    if (isTruncated) "点开看已保留内容（末尾 ${AiLogBus.TEXT_TAIL_MAX} 字）" else "点开看全文",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -560,10 +569,11 @@ private fun StreamingBody(text: String, streaming: Boolean, expanded: Boolean) {
     } else {
         0f
     }
+    val displayText = if (expanded || text.length <= BODY_COLLAPSED_SLICE) text else text.take(BODY_COLLAPSED_SLICE)
     val primary = MaterialTheme.colorScheme.primary
-    val body = remember(text, streaming, cursorAlpha, primary) {
+    val body = remember(displayText, streaming, cursorAlpha, primary) {
         buildAnnotatedString {
-            append(text)
+            append(displayText)
             if (streaming) {
                 withStyle(SpanStyle(color = primary.copy(alpha = cursorAlpha))) { append("▌") }
             }
@@ -814,6 +824,9 @@ private fun AiLogEmptyHint() {
 
 /** 正文折叠预览行数：够看清在讲什么，又不至于把一条长输出铺满整个屏幕 */
 internal const val BODY_PREVIEW_LINES = 6
+
+/** 折叠状态下送入排版的最大字符切片，避免 24K 字长文在未展开时每帧重排卡顿 */
+internal const val BODY_COLLAPSED_SLICE = 800
 
 /** 折叠状态下超过这个字数才给「点开看全文」提示（短输出提示是噪音） */
 internal const val BODY_PREVIEW_CHARS = 120

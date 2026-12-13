@@ -1,6 +1,7 @@
 package com.studyfriend.app.data.study
 
 import android.content.Context
+import com.studyfriend.app.data.DiagLog
 import com.studyfriend.app.data.LlmRole
 import com.studyfriend.app.data.ResolvedLlm
 import com.studyfriend.app.data.SettingsRepository
@@ -95,28 +96,53 @@ internal fun buildSummaryBatchUserJson(
  */
 internal object SummaryBatchParser {
 
-    private val chapterBlock = Regex(
-        """<章节\s*id\s*=\s*["']?(\d+)["']?\s*>(.*?)</章节>""",
-        RegexOption.DOT_MATCHES_ALL,
-    )
-    private val chapterOpen = Regex("""<章节\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+    private val chapterOpen = Regex("""<\s*章节\s*id\s*=\s*["']?(\d+)["']?\s*>""")
+    private val chapterClose = Regex("""</\s*章节\s*>""")
 
-    fun parse(raw: String, allowedIds: Set<Int>): Map<Int, SummaryBundle> {
-        val out = LinkedHashMap<Int, SummaryBundle>()
-        for (m in chapterBlock.findAll(raw)) {
-            val id = m.groupValues[1].toIntOrNull() ?: continue
-            if (id !in allowedIds || id in out) continue
-            TaggedBundleParser.parse(m.groupValues[2])?.let { out[id] = it }
+    fun parse(raw: String, allowedIds: Set<Int>): Map<Int, SummaryBundle> =
+        parseWithDiagnostics(raw, allowedIds).first
+
+    fun parseWithDiagnostics(raw: String, allowedIds: Set<Int>): Pair<Map<Int, SummaryBundle>, String> {
+        val opens = chapterOpen.findAll(raw).toList()
+        if (opens.isEmpty()) {
+            return emptyMap<Int, SummaryBundle>() to "未找到任何 <章节 id> 标签（输出 ${raw.length} 字）"
         }
-        val lastOpen = chapterOpen.findAll(raw).lastOrNull()
-        if (lastOpen != null) {
-            val id = lastOpen.groupValues[1].toIntOrNull()
-            val tail = raw.substring(lastOpen.range.last + 1)
-            if (id != null && id in allowedIds && id !in out && "</章节>" !in tail) {
-                TaggedBundleParser.parse(tail)?.let { out[id] = it }
+        val blocks = opens.mapIndexedNotNull { i, open ->
+            val rawId = open.groupValues[1].toIntOrNull() ?: return@mapIndexedNotNull null
+            val start = open.range.last + 1
+            val nextStart = if (i + 1 < opens.size) opens[i + 1].range.first else raw.length
+            val segment = raw.substring(start, nextStart)
+            val closeMatch = chapterClose.find(segment)
+            val inner = if (closeMatch != null) segment.substring(0, closeMatch.range.first) else segment
+            rawId to inner
+        }
+        val n = allowedIds.size
+        val rawIds = blocks.map { it.first }.toSet()
+        val shiftOneBased = n >= 2 &&
+            allowedIds == (0 until n).toSet() &&
+            0 !in rawIds &&
+            n in rawIds &&
+            rawIds.all { it in 1..n }
+
+        val out = LinkedHashMap<Int, SummaryBundle>()
+        val reasons = ArrayList<String>()
+        for ((rawId, inner) in blocks) {
+            val id = if (shiftOneBased) rawId - 1 else rawId
+            if (id !in allowedIds) {
+                reasons += "id=$rawId(越界)"
+                continue
+            }
+            if (id in out) continue
+            val (bundle, reason) = TaggedBundleParser.parseWithReason(inner)
+            if (bundle != null) {
+                out[id] = bundle
+            } else {
+                reasons += "id=$id(${reason ?: "无效"})"
             }
         }
-        return out
+        val diag = "共 ${blocks.size} 个章节块，id=${rawIds.sorted()}" +
+            if (reasons.isNotEmpty()) "，失败原因=${reasons.joinToString("; ")}" else ""
+        return out to diag
     }
 }
 
@@ -134,6 +160,8 @@ internal class SummaryBatchPlanner(
     private val chatTextFn: ChatTextFn,
     private val gate: AiConcurrency? = null,
 ) {
+
+    private class BatchFormatEmptyException(message: String) : Exception(message)
 
     private data class ChapterInterrupt(val order: Int, val title: String, val reason: String)
 
@@ -247,9 +275,14 @@ internal class SummaryBatchPlanner(
                                     val prevChapters = db.studyLoopDao()
                                         .prevChapterGists(bookId, task.items.first().chapter.idx)
                                         .takeLast(12).map { it.title to it.gist }
-                                    val parsed = runBatchWithRetry(
-                                        task.items, prevChapters, batchPrompt, llm, aiGate,
-                                    )
+                                    val parsed = try {
+                                        runBatchWithRetry(
+                                            task.items, prevChapters, batchPrompt, llm, aiGate,
+                                        )
+                                    } catch (e: BatchFormatEmptyException) {
+                                        DiagLog.w(TAG, "总结合批两轮均未解析出章节，退回逐章总结（${e.message}）")
+                                        emptyMap()
+                                    }
                                     val savedIds = HashSet<Long>()
                                     for ((bi, prep) in task.items.withIndex()) {
                                         val bundle = parsed[bi] ?: continue
@@ -343,6 +376,7 @@ internal class SummaryBatchPlanner(
         val baseUserJson = buildSummaryBatchUserJson(batch, prevChapters)
         val allowedIds = batch.indices.toSet()
         var lastError: Exception? = null
+        var lastDiag: String? = null
         var formatHint = false
         var attempt = 0
         // 网络/429 类失败按 ATTEMPTS 退避重试；0 章解析出时额外允许 1 次带纠偏语重试
@@ -350,7 +384,7 @@ internal class SummaryBatchPlanner(
             coroutineContext.ensureActive()
             aiGate.pause?.throwIfPaused()
             val userJson = if (formatHint) {
-                "$baseUserJson\n\n上次输出未按 <章节 id=\"N\">…</章节> 与五标签格式输出，请严格按格式逐章输出全部内容"
+                "$baseUserJson\n\n上次输出存在格式问题（${lastDiag ?: "未能解析出章节"}）。请严格按 <章节 id=\"N\">…</章节> 与五标签格式逐章输出全部内容，且每章的 <自测> 等五个子标签都必须写出完整闭合标签（如 </自测>），不可省略"
             } else {
                 baseUserJson
             }
@@ -378,9 +412,11 @@ internal class SummaryBatchPlanner(
                         ),
                     ) { }
                 }
-                val parsed = SummaryBatchParser.parse(raw, allowedIds)
+                val (parsed, diag) = SummaryBatchParser.parseWithDiagnostics(raw, allowedIds)
                 if (parsed.isNotEmpty()) return parsed
-                lastError = PlannerException("总结合批输出没有任何可解析的章节")
+                DiagLog.w(TAG, "总结合批第 ${attempt + 1} 次解析 0 章：$diag")
+                lastDiag = diag
+                lastError = BatchFormatEmptyException("总结合批输出没有任何可解析的章节（$diag）")
                 if (!formatHint) {
                     formatHint = true
                     attempt++
@@ -408,5 +444,6 @@ internal class SummaryBatchPlanner(
     companion object {
         const val PROMPT_SUMMARY_BATCH = "summary_pack_batch"
         private const val NETWORK_ATTEMPTS = 3
+        private const val TAG = "SummaryBatch"
     }
 }
