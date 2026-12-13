@@ -20,9 +20,7 @@ import com.studyfriend.app.data.db.StudyDatabase
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -231,55 +229,52 @@ class NotePlanner(
         val batches = batchBy(pending, batchSize) { w -> w.unit.texts.sumOf { it.length } }
         val nextBatch = AtomicInteger(0)
 
-        coroutineScope {
-            repeat(minOf(aiGate.max, batches.size)) {
-                launch {
-                    // 熔断/暂停后不再领新批：在途批次正常接收并落库
-                    while (interrupt.get() == null && !aiGate.isStopping) {
-                        val bi = nextBatch.getAndIncrement()
-                        if (bi >= batches.size) return@launch
-                        coroutineContext.ensureActive()
-                        val batch = batches[bi]
-                        try {
-                            if (batch.size == 1) {
-                                val w = batch[0]
-                                val plan = runUnitWithRetry(
-                                    w.unit, w.chapter, w.paragraphs, systemPrompt, llm, detail, aiGate,
-                                )
-                                saveNote(w.unit, plan, w.chapter.id, llm.model)
-                                generatedCount.incrementAndGet()
-                                val doneNow = doneCount.incrementAndGet()
-                                progressLock.withLock { onProgress(doneNow, totalUnits, w.chapter.title) }
-                            } else {
-                                val pausedMidBatch = runBatch(
-                                    batch, systemPrompt, batchPrompt, llm, detail, aiGate,
-                                ) { w, plan ->
-                                    saveNote(w.unit, plan, w.chapter.id, llm.model)
-                                    generatedCount.incrementAndGet()
-                                    val doneNow = doneCount.incrementAndGet()
-                                    progressLock.withLock { onProgress(doneNow, totalUnits, w.chapter.title) }
-                                }
-                                if (pausedMidBatch) {
-                                    pausedByUser.set(true)
-                                    return@launch
-                                }
-                            }
-                        } catch (e: CancellationException) {
-                            cancelRef.compareAndSet(null, e)
-                            throw e
-                        } catch (e: AiPausedException) {
-                            pausedByUser.set(true)
-                            return@launch
-                        } catch (e: Exception) {
-                            val at = (e as? NoteUnitException)?.ordinal ?: batch.first().globalOrdinal
-                            val info = UnitInterrupt(
-                                at,
-                                e.message ?: (e::class.simpleName ?: "未知错误"),
-                            )
-                            interrupt.updateAndGet { cur ->
-                                if (cur == null || info.atUnit < cur.atUnit) info else cur
-                            }
+        // 工人数随「最大并发」弹性变化：起步开 min(上限, 批数) 个，运行中把上限调大且还有批没领时自动补人
+        aiGate.runWorkers(batches.size, remaining = { nextBatch.get() < batches.size }) {
+            // 熔断/暂停后不再领新批：在途批次正常接收并落库
+            while (interrupt.get() == null && !aiGate.isStopping) {
+                val bi = nextBatch.getAndIncrement()
+                if (bi >= batches.size) return@runWorkers
+                coroutineContext.ensureActive()
+                val batch = batches[bi]
+                try {
+                    if (batch.size == 1) {
+                        val w = batch[0]
+                        val plan = runUnitWithRetry(
+                            w.unit, w.chapter, w.paragraphs, systemPrompt, llm, detail, aiGate,
+                        )
+                        saveNote(w.unit, plan, w.chapter.id, llm.model)
+                        generatedCount.incrementAndGet()
+                        val doneNow = doneCount.incrementAndGet()
+                        progressLock.withLock { onProgress(doneNow, totalUnits, w.chapter.title) }
+                    } else {
+                        val pausedMidBatch = runBatch(
+                            batch, systemPrompt, batchPrompt, llm, detail, aiGate,
+                        ) { w, plan ->
+                            saveNote(w.unit, plan, w.chapter.id, llm.model)
+                            generatedCount.incrementAndGet()
+                            val doneNow = doneCount.incrementAndGet()
+                            progressLock.withLock { onProgress(doneNow, totalUnits, w.chapter.title) }
                         }
+                        if (pausedMidBatch) {
+                            pausedByUser.set(true)
+                            return@runWorkers
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    cancelRef.compareAndSet(null, e)
+                    throw e
+                } catch (e: AiPausedException) {
+                    pausedByUser.set(true)
+                    return@runWorkers
+                } catch (e: Exception) {
+                    val at = (e as? NoteUnitException)?.ordinal ?: batch.first().globalOrdinal
+                    val info = UnitInterrupt(
+                        at,
+                        e.message ?: (e::class.simpleName ?: "未知错误"),
+                    )
+                    interrupt.updateAndGet { cur ->
+                        if (cur == null || info.atUnit < cur.atUnit) info else cur
                     }
                 }
             }

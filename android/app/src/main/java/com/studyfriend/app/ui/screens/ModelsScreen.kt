@@ -56,6 +56,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -488,16 +490,58 @@ private fun EditorDialog(vm: ModelsViewModel) {
                         value = ed.tempText,
                         onValueChange = { v -> vm.updateEditor { it.copy(tempText = v) } },
                         label = "温度（0.0–1.0，非法值用 0.3）",
+                        keyboardType = KeyboardType.Decimal,
                     )
-                    // 思考强度（2026-11-28）：四档单选存进档案，随全部文本链路请求走
+                    // 如实告知（2026-12-13）：各任务的温度是逐个校准过写死的（粗读 0.2、总结 0.4、
+                    // 讲解 0.5……），档案里的这个数只被下面「测试连接」用到——以前界面上没说
+                    Text(
+                        "只在「测试连接」时生效；粗读、讲解、总结各自用校准好的固定温度",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    // 请求节奏与花费（2026-12-13 补入口）：数据层一直支持按档案限速和按单价记账，
+                    // 但编辑弹层里没有这三个输入框，等于账本永远算不出钱。留空 = 不限速 / 不计价
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ModelInput(
+                            value = ed.inputPriceText,
+                            onValueChange = { v -> vm.updateEditor { it.copy(inputPriceText = v) } },
+                            label = "输入单价（元/百万 token）",
+                            placeholder = { Text("不填 = 不算花费") },
+                            modifier = Modifier.weight(1f),
+                            keyboardType = KeyboardType.Decimal,
+                        )
+                        ModelInput(
+                            value = ed.outputPriceText,
+                            onValueChange = { v -> vm.updateEditor { it.copy(outputPriceText = v) } },
+                            label = "输出单价（元/百万 token）",
+                            placeholder = { Text("不填 = 不算花费") },
+                            modifier = Modifier.weight(1f),
+                            keyboardType = KeyboardType.Decimal,
+                        )
+                    }
+                    Text(
+                        "按服务商公布的价格填，AI 页的「Token 与成本账本」才会显示估算花费",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    ModelInput(
+                        value = ed.rpmText,
+                        onValueChange = { v -> vm.updateEditor { it.copy(rpmText = v) } },
+                        label = "每分钟请求上限（可选）",
+                        placeholder = { Text("服务商限制请求数时才填，留空 = 不限速") },
+                        keyboardType = KeyboardType.Number,
+                    )
+                    // 思考强度（2026-11-28）：五档单选存进档案，随全部文本链路请求走
                     // （粗读/讲解/总结/总览/随手问/换个讲法/判卷）；视觉转写不传。
+                    // 「关闭」档（2026-12-13 补入口）：数据层第 3 期就支持 reasoning_effort=none，
+                    // 但这里一直没这一档，逐段讲解这类任务没法关掉思考来省时间和费用。
                     Text(
                         "思考强度",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("" to "默认", "low" to "低", "medium" to "中", "high" to "高").forEach { (v, label) ->
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("" to "默认", "none" to "关闭", "low" to "低", "medium" to "中", "high" to "高").forEach { (v, label) ->
                             FilterChip(
                                 selected = ed.effort == v,
                                 onClick = { vm.updateEditor { it.copy(effort = v) } },
@@ -506,7 +550,8 @@ private fun EditorDialog(vm: ModelsViewModel) {
                         }
                     }
                     Text(
-                        "推理模型「想多深」的调节；选默认就不发该参数（模型不支持时用它）",
+                        "推理模型「想多深」的调节。默认 = 不发该参数（模型不认识它时选这个）；" +
+                            "只想快点出结果、省费用时选「关闭」",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -560,15 +605,18 @@ private fun ModelInput(
     onValueChange: (String) -> Unit,
     label: String,
     placeholder: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    keyboardType: KeyboardType? = null,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(label) },
         placeholder = placeholder,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         singleLine = true,
         shape = RoundedCornerShape(12.dp),
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType ?: KeyboardType.Text),
     )
 }
 

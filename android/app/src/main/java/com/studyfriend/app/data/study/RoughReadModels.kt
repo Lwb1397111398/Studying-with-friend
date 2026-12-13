@@ -67,7 +67,7 @@ data class Decision(
 /** 块缺标率超阈值等不可自动修复的解析失败 */
 open class PlannerException(message: String) : Exception(message)
 
-/** 无 API Key/密钥失效：UI 据此引导"去设置"（结构化原因，避免文案字符串耦合） */
+/** 无 API Key/密钥失效：UI 据此引导「去填写 API Key」，直达「AI 模型」页（结构化原因，避免文案字符串耦合） */
 class MissingKeyException(message: String) : PlannerException(message)
 
 /**

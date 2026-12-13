@@ -489,6 +489,9 @@ private fun WebDavConfigDialog(vm: SettingsViewModel) {
                         color = if (vm.webDavTestError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     )
                 }
+                vm.webDavSaveError?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
             }
         },
         confirmButton = {

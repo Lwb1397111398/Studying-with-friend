@@ -95,12 +95,62 @@ class AiLogBusTest {
 
     @Test
     fun sessionsCap_keepsNewestFifty() {
-        repeat(AiLogBus.SESSIONS_MAX + 5) { AiLogBus.begin("任务$it", "m") }
+        repeat(AiLogBus.SESSIONS_MAX + 5) {
+            AiLogBus.finish(AiLogBus.begin("任务$it", "m"))
+        }
         val all = AiLogBus.snapshots.value
         assertEquals(AiLogBus.SESSIONS_MAX, all.size)
         // index 0 = 最新；最旧的 5 条（任务0~4）被裁掉
         assertEquals("任务${AiLogBus.SESSIONS_MAX + 4}", all[0].source)
         assertEquals("任务5", all.last().source)
+    }
+
+    @Test
+    fun sessionsCap_neverDropsARequestThatIsStillRunning() {
+        // 一个跑得特别久的请求（比如多章合批）比后面几十个都发起得早：按老规矩它会被当成
+        // 「最旧」裁掉，卡片消失但请求照跑。现在在途的不裁——腾位置改裁一条早就结束的
+        val slow = AiLogBus.begin("合批总结", "m")
+        repeat(AiLogBus.SESSIONS_MAX + 5) { AiLogBus.finish(AiLogBus.begin("任务$it", "m")) }
+        val all = AiLogBus.snapshots.value
+        assertEquals("条数仍守住上限", AiLogBus.SESSIONS_MAX, all.size)
+        assertEquals("在途的那条留了下来", "合批总结", all.last().source)
+        assertEquals(AiLogState.QUEUED, all.last().state)
+        // 对照上一例：没有在途时最旧的一条是「任务5」，这里多让出一个位置给在途的
+        assertEquals("任务6", all[all.lastIndex - 1].source)
+
+        AiLogBus.streaming(slow)
+        AiLogBus.delta(slow, "还在出字")
+        assertEquals("被裁掉的话这里就更新不到了", "还在出字", AiLogBus.snapshots.value.last().text)
+
+        AiLogBus.finish(slow)
+        assertEquals("它结束后就是普通的旧记录，之后腾位置时轮得到它", AiLogState.DONE, AiLogBus.snapshots.value.last().state)
+    }
+
+    @Test
+    fun sessionsCap_goesOverTheLimitOnlyWhileTooManyRequestsAreStillRunning() {
+        // 在途的比上限还多：谁都不裁，列表暂时超限；等它们陆续结束再裁回上限内
+        val running = (1..AiLogBus.SESSIONS_MAX + 3).map { AiLogBus.begin("在途$it", "m") }
+        assertEquals(AiLogBus.SESSIONS_MAX + 3, AiLogBus.snapshots.value.size)
+
+        for (id in running) AiLogBus.finish(id)
+        assertEquals(AiLogBus.SESSIONS_MAX, AiLogBus.snapshots.value.size)
+        assertEquals("在途4", AiLogBus.snapshots.value.last().source)
+    }
+
+    @Test
+    fun clearFinished_keepsRequestsStillRunning() {
+        val done = AiLogBus.begin("已完成", "m")
+        val failed = AiLogBus.begin("已失败", "m")
+        val running = AiLogBus.begin("在跑", "m")
+        AiLogBus.finish(done)
+        AiLogBus.finish(failed, error = "限流")
+        AiLogBus.streaming(running)
+
+        AiLogBus.clearFinished()
+        val left = AiLogBus.snapshots.value
+        assertEquals(listOf("在跑"), left.map { it.source })
+        AiLogBus.delta(running, "继续")
+        assertEquals("继续", AiLogBus.snapshots.value.single().text)
     }
 
     @Test

@@ -56,7 +56,16 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         val clamped = min.coerceIn(SettingsRepository.READ_GOAL_MIN, SettingsRepository.READ_GOAL_MAX)
         if (clamped == dailyGoal) return
         dailyGoal = clamped
-        viewModelScope.launch { repo.saveDailyGoalMinutes(clamped) }
+        viewModelScope.launch {
+            try {
+                repo.saveDailyGoalMinutes(clamped)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 以前这里不接：存不进去会直接闪退。现在退回库里的真实值，界面不留没存上的数
+                runCatching { repo.readDailyGoalMinutes() }.getOrNull()?.let { dailyGoal = it }
+            }
+        }
     }
 
     // —— 备份与恢复（数据安全轮）——
@@ -228,6 +237,10 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var webDavTestError by mutableStateOf(false)
         private set
+
+    /** 配置弹窗里的保存失败原因；null = 没出错。弹窗盖住了主界面，原因得显示在弹窗里 */
+    var webDavSaveError by mutableStateOf<String?>(null)
+        private set
     var syncBusy by mutableStateOf(false)
         private set
     var syncProgressText by mutableStateOf<String?>(null)
@@ -240,6 +253,7 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
     fun openWebDavDialog() {
         webDavTestResult = null
         webDavTestError = false
+        webDavSaveError = null
         showWebDavDialog = true
     }
 
@@ -293,13 +307,22 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
         syncFigures: Boolean,
     ) {
         viewModelScope.launch {
-            repo.saveWebDavConfig(
-                serverUrl = serverUrl,
-                username = username,
-                passwordPlain = passwordInput.takeIf { it.isNotBlank() },
-                remoteDir = remoteDir,
-                syncFigures = syncFigures,
-            )
+            try {
+                repo.saveWebDavConfig(
+                    serverUrl = serverUrl,
+                    username = username,
+                    passwordPlain = passwordInput.takeIf { it.isNotBlank() },
+                    remoteDir = remoteDir,
+                    syncFigures = syncFigures,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 以前这里不接：保存失败会直接闪退。现在留在弹窗里，把原因告诉老板
+                webDavSaveError = "保存失败：${e.message ?: "未知错误"}"
+                return@launch
+            }
+            webDavSaveError = null
             webDavConfig = repo.loadWebDavConfig()
             showWebDavDialog = false
             syncMessage = "WebDAV 配置已保存"
@@ -386,9 +409,19 @@ class SettingsViewModel(app: Application) : AndroidViewModel(app) {
                     backupIsError = true
                     backupMessage = "还没有诊断日志可导出（正常使用中未发生崩溃或 AI 任务失败）"
                 } else {
-                    app.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
-                    backupIsError = false
-                    backupMessage = "诊断日志已导出，可把文件发给 AI 帮你排障"
+                    // 打不开所选位置（比如那个目录刚被删）时 openOutputStream 返回 null：
+                    // 以前照样提示「已导出」，老板找不到文件还以为是自己弄丢了
+                    val written = app.contentResolver.openOutputStream(uri)?.use {
+                        it.write(text.toByteArray())
+                        true
+                    } == true
+                    if (written) {
+                        backupIsError = false
+                        backupMessage = "诊断日志已导出，可把文件发给 AI 帮你排障"
+                    } else {
+                        backupIsError = true
+                        backupMessage = "导出失败：无法写入所选位置，换一个位置再试"
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e

@@ -372,7 +372,8 @@ fun AppNav(
                     scrollParaId = paraId,
                     freshOpen = freshOpen,
                     onBack = { navController.popBackStack() },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    // 这三个页面上的入口全是「没配 API Key 时去填」：Key 在模型页（二级页），直接送到那里
+                    onOpenSettings = { navController.navigate(Routes.MODELS) },
                     onOpenSummary = { navController.navigate(Routes.summary(chapterId)) },
                     // 一章到底轮（2026-11-29）：导图 chip 直达总结包导图页签
                     onOpenSummaryMindmap = { navController.navigate(Routes.summary(chapterId, tab = "mindmap")) },
@@ -433,7 +434,8 @@ fun AppNav(
                     chapterId = chapterId,
                     initialTabId = entry.arguments?.getString("tab"),
                     onBack = { navController.popBackStack() },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    // 这三个页面上的入口全是「没配 API Key 时去填」：Key 在模型页（二级页），直接送到那里
+                    onOpenSettings = { navController.navigate(Routes.MODELS) },
                     onOpenChapter = { cid -> navController.navigate(Routes.read(cid)) },
                     // P1-③ 引用溯源：总结/串联胶囊跳阅读页指定段（ReadScreen scrollParaId 消费）
                     onOpenPara = { cid, pid -> navController.navigate(Routes.read(cid, paraId = pid)) },
@@ -447,7 +449,8 @@ fun AppNav(
                 BookOverviewScreen(
                     bookId = bookId,
                     onBack = { navController.popBackStack() },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    // 这三个页面上的入口全是「没配 API Key 时去填」：Key 在模型页（二级页），直接送到那里
+                    onOpenSettings = { navController.navigate(Routes.MODELS) },
                     onOpenChapter = { chapterId -> navController.navigate(Routes.read(chapterId)) },
                 )
             }

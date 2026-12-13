@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -68,6 +69,7 @@ import com.studyfriend.app.data.ai.AiLogBus
 import com.studyfriend.app.data.ai.AiLogSession
 import com.studyfriend.app.data.ai.AiLogState
 import com.studyfriend.app.data.ai.ResumableAiTask
+import com.studyfriend.app.data.ai.isFinished
 import com.studyfriend.app.data.db.AiUsageSummaryRow
 import com.studyfriend.app.ui.components.SectionCard
 import kotlinx.coroutines.Dispatchers
@@ -125,9 +127,30 @@ fun AiLogScreen(vm: AiLogViewModel) {
     }
     val hasActiveWork = running > 0 || inFlightCount > 0 || gateLabel != null
     val showPauseControl = hasActiveWork || isPaused || resumable != null
+    // 所有任务池合计的此刻在途请求数：并发调小后它会短暂高于新上限，节奏卡据此解释原因
+    val activeTotal by AiConcurrency.activeTotal.collectAsState()
 
     // 每次进页重读「请求节奏」旋钮（备份恢复可能整套换掉了设置，VM 却还活着）
     LaunchedEffect(Unit) { vm.reload() }
+
+    // 「清零」删的是落库的累计账本，找不回来：先问一句（2026-12-13）
+    var confirmClearLedger by remember { mutableStateOf(false) }
+    if (confirmClearLedger) {
+        AlertDialog(
+            onDismissRequest = { confirmClearLedger = false },
+            title = { Text("清零成本账本？") },
+            text = { Text("累计的调用次数、token 和估算花费会全部删除，找不回来。每次调用各自的运行日志不受影响。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearLedger = false
+                    scope.launch { app?.database?.aiUsageDao()?.clearAll() }
+                }) { Text("清零", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearLedger = false }) { Text("先不清") }
+            },
+        )
+    }
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
@@ -139,7 +162,12 @@ fun AiLogScreen(vm: AiLogViewModel) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item(key = "head") {
-                AiLogHeader(running = running, onClear = { AiLogBus.clear() })
+                // 只清已结束的：正在跑的请求卡片留着，不然请求还在跑、页面上却找不到它了
+                AiLogHeader(
+                    running = running,
+                    canClear = sessions.any { it.state.isFinished },
+                    onClear = { AiLogBus.clearFinished() },
+                )
             }
             if (showPauseControl) {
                 item(key = "pause-control") {
@@ -164,13 +192,13 @@ fun AiLogScreen(vm: AiLogViewModel) {
                     )
                 }
             }
-            item(key = "pacing") { RequestPacingCard(vm) }
+            item(key = "pacing") { RequestPacingCard(vm, activeTotal) }
 
             if (usageSummary.calls > 0) {
                 item(key = "usage-ledger-summary") {
                     UsageLedgerCard(
                         summary = usageSummary,
-                        onClear = { scope.launch { app?.database?.aiUsageDao()?.clearAll() } },
+                        onClear = { confirmClearLedger = true },
                     )
                 }
             }
@@ -197,9 +225,9 @@ fun AiLogScreen(vm: AiLogViewModel) {
     }
 }
 
-/** 页头：标题 + 进行中计数 + 清空。一级页，不再有返回箭头 */
+/** 页头：标题 + 进行中计数 + 清空已结束的日志。一级页，不再有返回箭头 */
 @Composable
-private fun AiLogHeader(running: Int, onClear: () -> Unit) {
+private fun AiLogHeader(running: Int, canClear: Boolean, onClear: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -214,8 +242,8 @@ private fun AiLogHeader(running: Int, onClear: () -> Unit) {
                 else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        IconButton(onClick = onClear) {
-            Icon(Icons.Filled.Delete, contentDescription = "清空日志")
+        IconButton(onClick = onClear, enabled = canClear) {
+            Icon(Icons.Filled.Delete, contentDescription = "清空已结束的日志")
         }
     }
 }
@@ -325,20 +353,31 @@ internal fun AiPauseControlCard(
 
 /**
  * 请求节奏（2026-12-12 从设置页迁入 + 四阶段跨章合批升级）：调完立刻能在下面日志看出变化。
+ * 「最大并发」改动即时生效（2026-12-13）；三项合批大小只影响之后新启动的任务。
+ *
+ * @param inFlight 所有任务池合计的此刻在途请求数（[AiConcurrency.activeTotal]）
  */
 @Composable
-private fun RequestPacingCard(vm: AiLogViewModel) {
+private fun RequestPacingCard(vm: AiLogViewModel, inFlight: Int) {
     SectionCard {
         Text("请求节奏与合批策略", style = MaterialTheme.typography.labelLarge)
         StepperRow(
             label = "最大并发",
-            hint = "全书分析、一章到底、讲解里同时跑几路",
+            hint = "同时跑几路；改动即时生效：调大马上多开，调小等在途的跑完再减",
             valueText = if (vm.aiConcurrency <= 1) "1 路（全排队）" else "${vm.aiConcurrency} 路",
             canDec = vm.aiConcurrency > AiConcurrency.MIN,
             canInc = vm.aiConcurrency < AiConcurrency.MAX,
             onDec = { vm.changeAiConcurrency(vm.aiConcurrency - 1) },
             onInc = { vm.changeAiConcurrency(vm.aiConcurrency + 1) },
         )
+        // 调小后的过渡窗口：在途数还没降到新上限，说清楚「为什么还有这么多路在跑」
+        concurrencyNote(vm.aiConcurrency, inFlight)?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
         StepperRow(
             label = "粗读合批",
             hint = "全书分析时一次粗读几章（单批上限 180 段）",
@@ -367,11 +406,23 @@ private fun RequestPacingCard(vm: AiLogViewModel) {
             onInc = { vm.changeSummaryBatch(vm.summaryBatch + 1) },
         )
         Text(
-            "按次计费下合批可大幅减少调用次数且保持同等深度；若某模型容易截断，可将对应项调小（调到 1 即退回逐段/逐章旧模式）。改动影响之后新发的请求。",
+            "按次计费下合批可大幅减少调用次数且保持同等深度；若某模型容易截断，可将对应项调小（调到 1 即退回逐段/逐章旧模式）。" +
+                "最大并发改动立即生效；三项合批大小影响之后新启动的任务，正在跑的按启动时排好的批计划走完。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+}
+
+/**
+ * 并发调小后的过渡提示：在途请求比新上限多时不掐它们，等降到上限以下才恢复补位
+ * （5 路调到 4 路：跑完的前 1 路不补位，之后一直保持 4 路）。
+ * 只在这段窗口返回一句话，其余时候返回 null 不占位。
+ */
+internal fun concurrencyNote(limit: Int, inFlight: Int): String? {
+    val extra = inFlight - limit
+    if (extra <= 0) return null
+    return "已调小：在途 $inFlight 路照常跑完、不打断；跑完的前 $extra 路不补位，之后保持 $limit 路"
 }
 
 /** 一行步进器：左侧标签+一句说明，右侧 − N + */

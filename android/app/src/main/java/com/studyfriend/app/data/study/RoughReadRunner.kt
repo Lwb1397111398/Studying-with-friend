@@ -41,7 +41,7 @@ sealed interface RoughRunState {
         val message: String,
     ) : RoughRunState
 
-    /** 未跑起来（章不存在/无段落/无 Key 等；keyIssue=true 时 UI 引导去设置） */
+    /** 未跑起来（章不存在/无段落/无 Key 等；keyIssue=true 时 UI 引导去「AI 模型」页填 Key） */
     data class Failed(
         val chapterId: Long,
         val message: String,

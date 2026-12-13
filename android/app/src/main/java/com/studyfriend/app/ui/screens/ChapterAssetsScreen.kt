@@ -625,7 +625,7 @@ private fun RecallPane(
                     modifier = Modifier.weight(1f),
                 )
                 if (keyIssue) {
-                    TextButton(onClick = onOpenSettings) { Text("去设置") }
+                    TextButton(onClick = onOpenSettings) { Text("去填写 API Key") }
                 }
             }
         }
@@ -718,6 +718,9 @@ private fun QuizCard(
     var expanded by rememberSaveable("quiz", qIndex.toString()) { mutableStateOf(false) }
     var revealed by rememberSaveable("quiz", qIndex.toString(), "revealed") { mutableStateOf(false) }
     var answerText by rememberSaveable("quiz", qIndex.toString(), "answer") { mutableStateOf("") }
+    // 连点/手抖保护（2026-12-13）：同一次自评只记一条。每点一次都落一条作答——答错还会把这张
+    // 错题卡再推进一次 FSRS，重复点等于连罚两遍；换了作答内容或换一档评价才算新的一次
+    var lastPick by rememberSaveable("quiz", qIndex.toString(), "lastPick") { mutableStateOf<String?>(null) }
 
     // 学习闭环轮 AI 判卷（手动触发，单次调用走讲解模型，不落库）
     val app = LocalContext.current.applicationContext as StudyApp
@@ -789,9 +792,21 @@ private fun QuizCard(
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { onAnswer(answerText, "CORRECT", aiSummary) }) { Text("答对") }
-                        OutlinedButton(onClick = { onAnswer(answerText, "PARTIAL", aiSummary) }) { Text("模糊") }
-                        OutlinedButton(onClick = { onAnswer(answerText, "WRONG", aiSummary) }) { Text("答错") }
+                        // 已记录的那一档实心亮起（与讲解自问卡同款）；再点同档不重复落库
+                        listOf("答对" to "CORRECT", "模糊" to "PARTIAL", "答错" to "WRONG").forEach { (label, verdict) ->
+                            val onPick = {
+                                val pick = "$verdict\u0000$answerText"
+                                if (lastPick != pick) {
+                                    lastPick = pick
+                                    onAnswer(answerText, verdict, aiSummary)
+                                }
+                            }
+                            if (latestVerdict == verdict) {
+                                Button(onClick = onPick) { Text(label) }
+                            } else {
+                                OutlinedButton(onClick = onPick) { Text(label) }
+                            }
+                        }
                     }
                     // 学习闭环轮：让搭子判卷（有作答才可判；结果就地展示）
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -830,7 +845,7 @@ private fun QuizCard(
                                 modifier = Modifier.weight(1f),
                             )
                             if (judgeKeyIssue) {
-                                TextButton(onClick = onOpenSettings) { Text("去设置") }
+                                TextButton(onClick = onOpenSettings) { Text("去填写 API Key") }
                             }
                         }
                     }
@@ -862,8 +877,11 @@ private fun SelfCheckCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("答对" to "CORRECT", "模糊" to "PARTIAL", "答错" to "WRONG").forEach { (label, verdict) ->
                         val onPick = {
-                            selectedVerdict = verdict
-                            onAnswer(question.q, verdict)
+                            // 已经选在这一档就不重复落库（连点/手抖）
+                            if (selectedVerdict != verdict) {
+                                selectedVerdict = verdict
+                                onAnswer(question.q, verdict)
+                            }
                         }
                         if (selectedVerdict == verdict) {
                             Button(onClick = onPick) { Text(label) }

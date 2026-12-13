@@ -200,13 +200,15 @@ internal fun ThinkingFoldBlock(
     }
 }
 
-/** 共用流式正文占位卡片 */
+/** 共用流式正文占位卡片。[selectable] 默认关：输出还在一个字一个字变的时候不开放长按选择，
+ *  等文字定稿（调用方传 true）再开，避免选中状态下内容不断变化 */
 @Composable
 internal fun AiStreamingBubble(
     text: String,
     useMarkdown: Boolean = false,
     modifier: Modifier = Modifier,
     bodyModifier: Modifier = Modifier,
+    selectable: Boolean = false,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -218,6 +220,7 @@ internal fun AiStreamingBubble(
             MdText(
                 md = display,
                 modifier = bodyModifier.padding(12.dp),
+                selectable = selectable,
             )
         } else {
             Text(
@@ -268,11 +271,11 @@ internal fun AiStreamErrorBlock(
         if (noKey) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    "还没有配置 AI，先去设置页填好 API 地址和 Key。",
+                    "还没有配置 AI，先去「AI 模型」页填好 API 地址和 Key。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Button(onClick = onOpenSettings) { Text("去设置") }
+                Button(onClick = onOpenSettings) { Text("去填写 API Key") }
             }
         }
     }

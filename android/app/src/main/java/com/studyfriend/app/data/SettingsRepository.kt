@@ -788,10 +788,14 @@ class SettingsRepository(
         const val KEY_READ_VOLUME_KEY = "read_volume_key"
         // 指读模式（2026-11-29 组合版）：单指划动拦截不滚屏、点按翻页、双指滚动
         const val KEY_READ_FINGER_TRACE = "read_finger_trace"
-        // 阅读字体（实景体验轮第七波）：default=系统 / lxgw=霞鹜文楷 Lite
+        // 阅读字体（实景体验轮第七波）：default=系统 / lxgw=霞鹜文楷 Lite；
+        // 2026-12-13 起加 source-han-serif=思源宋体，以及「file:<内容哈希>」= 本机导入的字体
+        // （可选项清单与导入管理在 ReadFonts，这里只放键名与内置 id）
         const val KEY_READ_FONT_FAMILY = "read_font_family"
         const val READ_FONT_DEFAULT = "default"
         const val READ_FONT_LXGW = "lxgw"
+        const val READ_FONT_SOURCE_HAN_SERIF = "source-han-serif"
+        const val READ_FONT_IMPORTED_PREFIX = "file:"
         // 阅读页亮度（实景体验轮第七波）：-1=跟随系统；0.15~1.0=固定亮度
         const val KEY_READ_BRIGHTNESS = "read_brightness"
         const val READ_BRIGHTNESS_MIN = 0.15f

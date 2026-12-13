@@ -32,7 +32,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -54,15 +53,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.font.Font
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
-import com.studyfriend.app.R
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.study.ChapterAnalysisState
 import com.studyfriend.app.data.study.NoteRunState
@@ -380,7 +376,7 @@ internal fun ChapterToolsRow(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onChapterStart) { Text("重试") }
                         if (chapterAnalysisState.keyIssue) {
-                            TextButton(onClick = onOpenSettings) { Text("去设置") }
+                            TextButton(onClick = onOpenSettings) { Text("去填写 API Key") }
                         }
                     }
                 }
@@ -468,7 +464,7 @@ internal fun ChapterToolsRow(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onStart) { Text("重试") }
                         if (failure.keyIssue) {
-                            TextButton(onClick = onOpenSettings) { Text("去设置") }
+                            TextButton(onClick = onOpenSettings) { Text("去填写 API Key") }
                         }
                     }
                 }
@@ -701,13 +697,20 @@ internal fun FontSizeSheet(
     onThemeChange: (String) -> Unit,
     volumeKey: Boolean,
     onVolumeKeyChange: (Boolean) -> Unit,
-    fontFamilyId: String,
+    font: ReadFontSelection,
     onFontFamilyChange: (String) -> Unit,
+    onImportFont: (android.net.Uri) -> Unit,
+    onFontDelete: (String) -> Unit,
+    fontMessage: ReadFontMessage?,
+    onFontMessageShown: () -> Unit,
     brightness: Float,
     onBrightnessChange: (Float) -> Unit,
     onChange: (Int, Float) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val fontFamilyId = font.selectedId
+    // 预览文字与选中的胶囊都用当前字体的字族渲染
+    val previewFamily = remember(font.selected) { readFontFamilyOf(font.selected) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier
@@ -742,9 +745,7 @@ internal fun FontSizeSheet(
                 "示例文字：保理合同是应收账款债权人将现有的……",
                 fontSize = fontSize.sp,
                 lineHeight = (fontSize * lineHeightMult).toInt().sp,
-                fontFamily = if (fontFamilyId == SettingsRepository.READ_FONT_LXGW) {
-                    FontFamily(Font(R.font.lxgw_wenkai_lite_regular))
-                } else null,
+                fontFamily = previewFamily,
             )
             Slider(
                 value = fontSize.toFloat(),
@@ -851,34 +852,19 @@ internal fun FontSizeSheet(
             }
 
             Spacer(Modifier.height(12.dp))
-            // 阅读字体（第七波）：默认系统字体 / 霞鹜文楷 Lite（OFL-1.1 随包再分发）——
-            // 正文段与节标题即时切换，即点即存
+            // 阅读字体（第七波两款 → 2026-12-13 扩充）：系统默认 / 霞鹜文楷 / 思源宋体
+            // （后两款 OFL-1.1 随包再分发）+ 本机导入的字体文件；正文段与节标题即时切换，即点即存
             Text("阅读字体", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilterChip(
-                    selected = fontFamilyId == SettingsRepository.READ_FONT_DEFAULT,
-                    onClick = { onFontFamilyChange(SettingsRepository.READ_FONT_DEFAULT) },
-                    label = { Text("系统默认") },
-                )
-                FilterChip(
-                    selected = fontFamilyId == SettingsRepository.READ_FONT_LXGW,
-                    onClick = { onFontFamilyChange(SettingsRepository.READ_FONT_LXGW) },
-                    label = {
-                        Text(
-                            "霞鹜文楷",
-                            fontFamily = if (fontFamilyId == SettingsRepository.READ_FONT_LXGW) {
-                                FontFamily(Font(R.font.lxgw_wenkai_lite_regular))
-                            } else null,
-                        )
-                    },
-                )
-            }
-            Text(
-                "楷体风格开源字体（OFL 许可），正文与节标题生效",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
+            ReadFontPicker(
+                selectedId = fontFamilyId,
+                options = font.options,
+                selectedFamily = previewFamily,
+                onSelect = onFontFamilyChange,
+                onImportUri = onImportFont,
+                onDelete = onFontDelete,
+                message = fontMessage,
+                onMessageShown = onFontMessageShown,
             )
 
             Spacer(Modifier.height(12.dp))

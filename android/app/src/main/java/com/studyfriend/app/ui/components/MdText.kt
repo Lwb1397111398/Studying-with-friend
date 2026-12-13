@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -95,57 +96,77 @@ internal fun buildInline(text: String): AnnotatedString = buildAnnotatedString {
 }
 
 /** 总结包 md 渲染（计划 M5 §3.3）：标题分三级加粗、列表、引用竖条、粗体/斜体/行内代码生效；
- *  P1-③ 引用溯源：onParaRef 非空时〔p编号〕渲染成可点胶囊（回调标记编号=段落 idx） */
+ *  P1-③ 引用溯源：onParaRef 非空时〔p编号〕渲染成可点胶囊（回调标记编号=段落 idx）。
+ *  [selectable] 为 true（默认）时外面套系统选择框：长按可选中复制（2026-12-13）——总结、记忆思路、
+ *  串联、随手问回答这些 AI 写的文字经常要摘一段出去，〔p编号〕胶囊照旧可点。流式输出途中传 false：
+ *  文字还在一个字一个字变的时候不开放选择。阅读页的讲解卡不走这里，那边的单击与长按另有一套手势。 */
 @Composable
-fun MdText(md: String, modifier: Modifier = Modifier, onParaRef: ((Int) -> Unit)? = null) {
+fun MdText(
+    md: String,
+    modifier: Modifier = Modifier,
+    onParaRef: ((Int) -> Unit)? = null,
+    selectable: Boolean = true,
+) {
     val blocks = remember(md) { parseMdBlocks(md) }
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        blocks.forEach { block ->
-            when (block) {
-                is MdBlock.Heading -> RefAwareText(
-                    block.text,
-                    when (block.level) {
-                        1 -> MaterialTheme.typography.titleLarge
-                        2 -> MaterialTheme.typography.titleMedium
-                        else -> MaterialTheme.typography.titleSmall
-                    },
-                    onParaRef,
-                )
-                is MdBlock.Bullet -> Row {
-                    Text("• ", style = MaterialTheme.typography.bodyLarge)
-                    RefAwareText(block.text, MaterialTheme.typography.bodyLarge, onParaRef)
-                }
-                is MdBlock.Ordered -> Row {
-                    Text("${block.num} ", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                    RefAwareText(block.text, MaterialTheme.typography.bodyLarge, onParaRef)
-                }
-                is MdBlock.Quote -> Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                ) {
-                    Box(
-                        Modifier
-                            .width(3.dp)
-                            .fillMaxHeight()
-                            .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp)),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    RefAwareText(
+    MdTextContainer(selectable = selectable, modifier = modifier) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            blocks.forEach { block ->
+                when (block) {
+                    is MdBlock.Heading -> RefAwareText(
                         block.text,
-                        MaterialTheme.typography.bodyMedium,
+                        when (block.level) {
+                            1 -> MaterialTheme.typography.titleLarge
+                            2 -> MaterialTheme.typography.titleMedium
+                            else -> MaterialTheme.typography.titleSmall
+                        },
                         onParaRef,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
+                    )
+                    is MdBlock.Bullet -> Row {
+                        Text("• ", style = MaterialTheme.typography.bodyLarge)
+                        RefAwareText(block.text, MaterialTheme.typography.bodyLarge, onParaRef)
+                    }
+                    is MdBlock.Ordered -> Row {
+                        Text("${block.num} ", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        RefAwareText(block.text, MaterialTheme.typography.bodyLarge, onParaRef)
+                    }
+                    is MdBlock.Quote -> Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                    ) {
+                        Box(
+                            Modifier
+                                .width(3.dp)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp)),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        RefAwareText(
+                            block.text,
+                            MaterialTheme.typography.bodyMedium,
+                            onParaRef,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    is MdBlock.Para -> RefAwareText(
+                        block.text,
+                        MaterialTheme.typography.bodyLarge,
+                        onParaRef,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                is MdBlock.Para -> RefAwareText(
-                    block.text,
-                    MaterialTheme.typography.bodyLarge,
-                    onParaRef,
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
         }
+    }
+}
+
+/** [selectable] 时套系统选择框（长按选中、拖把手、复制），否则原样输出 */
+@Composable
+private fun MdTextContainer(selectable: Boolean, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    if (selectable) {
+        SelectionContainer(modifier = modifier, content = content)
+    } else {
+        Box(modifier) { content() }
     }
 }

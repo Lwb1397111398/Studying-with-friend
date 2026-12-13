@@ -69,7 +69,7 @@ class AiStreamBlockTest {
         }
         compose.onNodeWithText("网络超时").assertExists()
         compose.onNodeWithText("重试").performClick()
-        compose.onNodeWithText("去设置").performClick()
+        compose.onNodeWithText("去填写 API Key").performClick()
         assertTrue(retried)
         assertTrue(openedSettings)
     }

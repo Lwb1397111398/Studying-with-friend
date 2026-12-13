@@ -11,15 +11,15 @@
 | AiGate 全局互斥 | Mutex.tryLock 原子占锁 + label/busy StateFlow；粗读与讲解共用一把锁，任何时刻只跑一个 AI 任务；end() 仅持有者 finally 调用（tryBegin 失败路径不触发 end） |
 | join 模式自替换 | start 捕获旧 job → cancel → 新协程 `old?.join()` 后再 tryBegin——旧 job 的 finally gate.end() 必先于 join 返回，消除"cancel 异步、旧锁未释放、新任务假失败"竞态；stop() 只 cancel 不清 job 引用（供下次 join） |
 | 讲解单元枚举 | `enumerateUnits`：EXPLAIN 段→单段单元；GROUP 按 groupId 值聚合（与 M4a countUnits 口径一致），锚=组内 idx==groupId 成员、缺失（孤儿组员）回退组内最小 idx；组员<2 退化单段、>3 截前 3；SKIP/NONE/groupId null 不成单元 |
-| 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 分批 chat 文本流（**批次级 N 路并发**，N = 设置页「AI 最大并发」，1 = 全串联；单元级重试 3 次，`AiException.retryable=false` 的直断=鉴权/额度耗尽；退避可被渠道熔断提前唤醒）→ 标签解析 → 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
+| 批量讲解流水线 | NotePlanner：前置检查（无 Key→MissingKeyException）→ 枚举 → 孤儿 note 清理（在空单元早退之前）→ 空单元直接 Succeeded → 缓存判定 → 分批 chat 文本流（**批次级 N 路并发**，走弹性工人池 `aiGate.runWorkers(batches.size, remaining)`，N = AI 页「最大并发」——跑的中途调大会立刻补开工人，调小则多出的几路跑完不补位（2026-12-13）；1 = 全串联；单元级重试 3 次，`AiException.retryable=false` 的直断=鉴权/额度耗尽；退避可被渠道熔断提前唤醒）→ 标签解析 → 先删后插（同 paraIds 唯一化）→ 即时落库（天然断点，中断保留已完成） |
 | **跨章批次化（2026-12-12 请求合并与跨章拼批升级）** | 一次请求打包 1~10 个讲解单元（AI 页「讲解批大小」，默认 5，1 = 逐单元旧行为）。单章入口 `run()` 用 `units[]`；全书分析入口 `NotePlanner.runBook()` 把未缓存单元跨越章界混合凑批（同批跨多章时打包为 `{"chapters":[...]}`，单批唯一一章自动退回 `units[]`；输入字数上限 `NOTE_BATCH_CHARS_MAX = 80_000`）。批调用在学科化 `explain_note` 之后追加 `explain_note_batch.txt`（已消除"批大就少写细节"的减量表述）；`NoteBatchParser` 与 `NoteTaggedParser` 按开放式切片与已知标签界兜底捞取 `<单元 id="N">`（兼容漏写 `</自测>` 或中间 `</单元>` 及严格 1-based 编号自适配）并按各单元所属章校验 `〔p编号〕` 白名单；**部分成功即落库**，缺单元退回单单元路径补跑；接入 `AiPauseController` 后暂停触发时跳过补跑并保住已落库卡片。 |
 | 缓存判定 | paraIds 精确匹配 + promptVersion==NOTE_VERSION + friendly 非空三条件；版本过期/force 先删旧行再重生成，插入前再删一次防重 |
 | prompt 输入 | 章 gist/terms（按批或按分组只发一次）+ 组内 why（"；"连接）+ 前后段各 200 字 + 段落文本（每段 10000、合计 40000 封顶，批输入总字数 `NOTE_BATCH_CHARS_MAX = 80_000`）；temperature 0.5 / maxTokens = `AiBudgets.noteBatchTokens(批大小, 详略档)`（`OVERHEAD_TOKENS = 3_000`，上限 32768） |
 | 输出规整 | NoteParser：friendly 缺失按单元失败走重试；title 回退锚段前 16 字；analogy 80 / keyPoints 过滤截 5 条各 30 字 / memoryHook 40 / check_questions 过滤截 3（M5 自测卡输入） |
 | 讲解工具条四态 | NoteBar（ActionBar 之下、要点卡之上）：进行中（进度 x/y+停止）/ 另一任务占用（禁用提示）/ 全部生成（N 处+重新生成）/ 部分·无（"让搭子讲解本章（共 N 处）"或"继续生成（已有 x/N）"）；中断原因以小字同现；单元空不渲染；状态按数据推导，进程重启可恢复"继续"入口 |
 | force 二次确认 | "重新生成"先弹确认框（覆盖现有讲解），确认才 force=true |
-| 讲解卡 | NoteCard 渲染在锚段 ParaRow 之下：标题+大白话+打个比方+要点列表+记忆钩子（primary 色）；生成中本章 Running 时全部未成卡单元统一"搭子正在讲这一段…"占位；只认 promptVersion 匹配且 friendly 非空的行；**P1-③ 引用溯源**：onJumpPara 非空时 friendly 里的〔p编号〕渲染成可点胶囊「段N」（foundation InlineTextContent），点击滚动到对应段 |
-| 结构化错误 | 无 Key → Failed.keyIssue=true（UI 引导去设置）；占用拒绝 → Failed("另一项 AI 任务进行中") |
+| 讲解卡 | NoteCard 渲染在锚段 ParaRow 之下：标题+大白话+打个比方+要点列表+记忆钩子（primary 色）；生成中本章 Running 时全部未成卡单元统一"搭子正在讲这一段…"占位；只认 promptVersion 匹配且 friendly 非空的行；**P1-③ 引用溯源**：onJumpPara 非空时 friendly 里的〔p编号〕渲染成可点胶囊「段N」（foundation InlineTextContent），点击滚动到对应段。**长按复制暂未开放**（2026-12-13 调研后暂缓，结论见决策 21）：要点卡 `GistCard` 同。总结 / 记忆 / 串联 / 随手问那几处已可长按选中复制（走 M5 的 `MdText`） |
+| 结构化错误 | 无 Key → Failed.keyIssue=true（UI 引导「去填写 API Key」，直达「AI 模型」页）；占用拒绝 → Failed("另一项 AI 任务进行中") |
 
 ## 入口文件
 
@@ -80,6 +80,7 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 18. **部分成功即落库 + 缺单元单路径补跑**（不是重发整批）：批输出被截断时，重发整批等于把已写好的单元重烧一遍钱；补跑后最坏请求数（1 批 + 缺数）仍 ≤ 逐单元的总数，不比现状贵。补跑用单单元 prompt（批说明里的 `units[]` 对单单元调用是噪音）。
 19. **补跑失败要报准序号**：`NoteUnitException(ordinal)` 专为"中断于第 N 条"服务——不做这个信号，中断点会退化成"批首单元序号"，UI 上的小字会把责任指到没出错的那条。
 20. **默认批 3 会改既有测试的调用计数**：`NotePlannerTest`（10 处 `assertEquals(n, noteCalls)`）、`PromptAndPlannerCalibrationTest`、`ChapterAnalysisRunnerTest`、`BookAnalysisRunnerTest`、`LongTaskCoordinatorTest` 全是"N 单元 = N 次调用"口径，**必须显式 `saveAiNoteBatch(1)` 锁死**（不是放宽断言）；批路径的默认设置端到端由 `ChapterAnalysisRunnerTest.runChapter_defaultBatchSizePacksUnitsIntoOneRequest` 单独覆盖。
+21. **讲解卡「长按复制」暂缓（2026-12-13 调研结论，代码已撤回、未上线）**：目标是讲解卡 / 要点卡能长按选中复制。实测（Robolectric 逐通道打点）得到三条事实：①这版界面库（foundation 1.7.5）的 `SelectionContainer` **不消费**按下与抬起事件——阅读页外层 `LazyColumn` 的 `detectTapGestures` 照样收得到，所以轻点切沉浸栏 / 翻页不会被它吃掉；②但外层那个轻点识别**没有长按分支**，「长按选完字松手」在它看来也是一次轻点——翻页模式下选完一松手就翻一页；③〔p编号〕胶囊放在 `SelectionContainer` 里照旧可点（胶囊自己的 `clickable` 先消费按下）。要做成，得让讲解卡自己接管整套手势（消费按下以挡住外层、自己识别轻点再转发给 `handleBodyTap`、长按不转发），而 Robolectric 里走不了真长按（选择框长按会拉起系统放大镜 `android.widget.Magnifier`，测试环境没有 Surface，`dismiss()` 抛空指针），这部分没法在上线前验证。阅读页是全 App 手势最密的一屏，**不在无法实测时冒险**——留到能在真机上验证时再做；做过一版的教训：不能拿「按下有没有被消费」区分点胶囊还是点正文，也不能用布尔标记在各节点间传手势状态（协程恢复先后无保证）。
 
 ## 测试矩阵（M4b 新增 28 例，全项目 130/130 绿）
 
@@ -117,4 +118,4 @@ test/.../M4bUiSmokeTest.kt      3 例（Compose 冒烟）
 
 ## 最后更新
 
-2026-12-13 · 同步加固 `NoteTaggedParser` 与 `NoteBatchParser`：采用闭合优先 + 已知标签边界兜底（兼容漏写 `</自测>` 或中间 `</单元>`），并增加严格 1-based 单元编号自适配。
+2026-12-13 · 讲解批次级并发改走弹性工人池 `aiGate.runWorkers`（AI 页把并发调大时，在跑的讲解立刻补开工人；调小不掐在途、多出的几路跑完不补位）；调研「讲解卡长按复制」后暂缓，实测结论见决策 21。；缺 Key 的引导统一为「去填写 API Key」，直达「AI 模型」页

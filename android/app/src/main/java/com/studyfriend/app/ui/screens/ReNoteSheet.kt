@@ -210,6 +210,8 @@ internal fun ReNoteContent(
         AiStreamingBubble(
             text = result ?: streamState.streaming ?: "搭子正在写…",
             useMarkdown = true,
+            // 写完定稿了才开放长按选择；输出途中文字一直在变，不开放
+            selectable = result != null,
             modifier = if (isSidePanel) Modifier.weight(1f) else Modifier,
             bodyModifier = bodyMod,
         )

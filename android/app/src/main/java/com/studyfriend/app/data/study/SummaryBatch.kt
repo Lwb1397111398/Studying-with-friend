@@ -17,9 +17,7 @@ import com.studyfriend.app.data.db.DbValues
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -232,120 +230,117 @@ internal class SummaryBatchPlanner(
         val cancelRef = AtomicReference<CancellationException?>(null)
         val progressLock = Mutex()
 
-        coroutineScope {
-            repeat(minOf(aiGate.max, tasks.size)) {
-                launch {
-                    while (interrupt.get() == null && !aiGate.isStopping) {
-                        val ti = nextTask.getAndIncrement()
-                        if (ti >= tasks.size) return@launch
-                        coroutineContext.ensureActive()
-                        when (val task = tasks[ti]) {
-                            is WorkTask.Single -> {
-                                val ch = task.prepared.chapter
+        // 工人数随「最大并发」弹性变化：起步开 min(上限, 任务数) 个，运行中把上限调大且还有任务没领时自动补人
+        aiGate.runWorkers(tasks.size, remaining = { nextTask.get() < tasks.size }) {
+            while (interrupt.get() == null && !aiGate.isStopping) {
+                val ti = nextTask.getAndIncrement()
+                if (ti >= tasks.size) return@runWorkers
+                coroutineContext.ensureActive()
+                when (val task = tasks[ti]) {
+                    is WorkTask.Single -> {
+                        val ch = task.prepared.chapter
+                        try {
+                            singlePlanner.run(ch.id)
+                            val done = doneCount.incrementAndGet()
+                            progressLock.withLock { onProgress(done, chapters.size, ch.title) }
+                        } catch (e: CancellationException) {
+                            cancelRef.compareAndSet(null, e)
+                            throw e
+                        } catch (e: AiPausedException) {
+                            pausedByUser.set(true)
+                            return@runWorkers
+                        } catch (e: MissingKeyException) {
+                            throw e
+                        } catch (e: PlannerException) {
+                            skipNotes.add("《${ch.title}》总结未生成（${e.message ?: "内容不足"}）")
+                            val done = doneCount.incrementAndGet()
+                            progressLock.withLock { onProgress(done, chapters.size, ch.title) }
+                        } catch (e: Exception) {
+                            val info = ChapterInterrupt(
+                                task.order,
+                                ch.title,
+                                "总结时出错：${e.message ?: "未知错误"}。已完成部分已保存",
+                            )
+                            interrupt.updateAndGet { cur ->
+                                if (cur == null || info.order < cur.order) info else cur
+                            }
+                        }
+                    }
+
+                    is WorkTask.Batch -> {
+                        try {
+                            val prevChapters = db.studyLoopDao()
+                                .prevChapterGists(bookId, task.items.first().chapter.idx)
+                                .takeLast(12).map { it.title to it.gist }
+                            val parsed = try {
+                                runBatchWithRetry(
+                                    task.items, prevChapters, batchPrompt, llm, aiGate,
+                                )
+                            } catch (e: BatchFormatEmptyException) {
+                                DiagLog.w(TAG, "总结合批两轮均未解析出章节，退回逐章总结（${e.message}）")
+                                emptyMap()
+                            }
+                            val savedIds = HashSet<Long>()
+                            for ((bi, prep) in task.items.withIndex()) {
+                                val bundle = parsed[bi] ?: continue
+                                singlePlanner.persistSummary(prep, bundle, llm.model)
+                                savedIds += prep.chapter.id
+                                val done = doneCount.incrementAndGet()
+                                progressLock.withLock { onProgress(done, chapters.size, prep.chapter.title) }
+                            }
+                            // 批内缺失章：仅在未暂停且未熔断时回退单章路径补跑
+                            for ((bi, prep) in task.items.withIndex()) {
+                                if (prep.chapter.id in savedIds) continue
+                                if (aiGate.isStopping) {
+                                    if (aiGate.pause?.isPaused == true) pausedByUser.set(true)
+                                    break
+                                }
+                                if (interrupt.get() != null) break
+                                coroutineContext.ensureActive()
                                 try {
-                                    singlePlanner.run(ch.id)
+                                    singlePlanner.run(prep.chapter.id)
                                     val done = doneCount.incrementAndGet()
-                                    progressLock.withLock { onProgress(done, chapters.size, ch.title) }
+                                    progressLock.withLock { onProgress(done, chapters.size, prep.chapter.title) }
                                 } catch (e: CancellationException) {
                                     cancelRef.compareAndSet(null, e)
                                     throw e
                                 } catch (e: AiPausedException) {
                                     pausedByUser.set(true)
-                                    return@launch
+                                    return@runWorkers
                                 } catch (e: MissingKeyException) {
                                     throw e
                                 } catch (e: PlannerException) {
-                                    skipNotes.add("《${ch.title}》总结未生成（${e.message ?: "内容不足"}）")
+                                    skipNotes.add("《${prep.chapter.title}》总结未生成（${e.message ?: "内容不足"}）")
                                     val done = doneCount.incrementAndGet()
-                                    progressLock.withLock { onProgress(done, chapters.size, ch.title) }
+                                    progressLock.withLock { onProgress(done, chapters.size, prep.chapter.title) }
                                 } catch (e: Exception) {
                                     val info = ChapterInterrupt(
-                                        task.order,
-                                        ch.title,
+                                        orderByChapterId[prep.chapter.id] ?: (task.order + bi),
+                                        prep.chapter.title,
                                         "总结时出错：${e.message ?: "未知错误"}。已完成部分已保存",
                                     )
                                     interrupt.updateAndGet { cur ->
                                         if (cur == null || info.order < cur.order) info else cur
                                     }
+                                    break
                                 }
                             }
-
-                            is WorkTask.Batch -> {
-                                try {
-                                    val prevChapters = db.studyLoopDao()
-                                        .prevChapterGists(bookId, task.items.first().chapter.idx)
-                                        .takeLast(12).map { it.title to it.gist }
-                                    val parsed = try {
-                                        runBatchWithRetry(
-                                            task.items, prevChapters, batchPrompt, llm, aiGate,
-                                        )
-                                    } catch (e: BatchFormatEmptyException) {
-                                        DiagLog.w(TAG, "总结合批两轮均未解析出章节，退回逐章总结（${e.message}）")
-                                        emptyMap()
-                                    }
-                                    val savedIds = HashSet<Long>()
-                                    for ((bi, prep) in task.items.withIndex()) {
-                                        val bundle = parsed[bi] ?: continue
-                                        singlePlanner.persistSummary(prep, bundle, llm.model)
-                                        savedIds += prep.chapter.id
-                                        val done = doneCount.incrementAndGet()
-                                        progressLock.withLock { onProgress(done, chapters.size, prep.chapter.title) }
-                                    }
-                                    // 批内缺失章：仅在未暂停且未熔断时回退单章路径补跑
-                                    for ((bi, prep) in task.items.withIndex()) {
-                                        if (prep.chapter.id in savedIds) continue
-                                        if (aiGate.isStopping) {
-                                            if (aiGate.pause?.isPaused == true) pausedByUser.set(true)
-                                            break
-                                        }
-                                        if (interrupt.get() != null) break
-                                        coroutineContext.ensureActive()
-                                        try {
-                                            singlePlanner.run(prep.chapter.id)
-                                            val done = doneCount.incrementAndGet()
-                                            progressLock.withLock { onProgress(done, chapters.size, prep.chapter.title) }
-                                        } catch (e: CancellationException) {
-                                            cancelRef.compareAndSet(null, e)
-                                            throw e
-                                        } catch (e: AiPausedException) {
-                                            pausedByUser.set(true)
-                                            return@launch
-                                        } catch (e: MissingKeyException) {
-                                            throw e
-                                        } catch (e: PlannerException) {
-                                            skipNotes.add("《${prep.chapter.title}》总结未生成（${e.message ?: "内容不足"}）")
-                                            val done = doneCount.incrementAndGet()
-                                            progressLock.withLock { onProgress(done, chapters.size, prep.chapter.title) }
-                                        } catch (e: Exception) {
-                                            val info = ChapterInterrupt(
-                                                orderByChapterId[prep.chapter.id] ?: (task.order + bi),
-                                                prep.chapter.title,
-                                                "总结时出错：${e.message ?: "未知错误"}。已完成部分已保存",
-                                            )
-                                            interrupt.updateAndGet { cur ->
-                                                if (cur == null || info.order < cur.order) info else cur
-                                            }
-                                            break
-                                        }
-                                    }
-                                } catch (e: CancellationException) {
-                                    cancelRef.compareAndSet(null, e)
-                                    throw e
-                                } catch (e: AiPausedException) {
-                                    pausedByUser.set(true)
-                                    return@launch
-                                } catch (e: MissingKeyException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    val info = ChapterInterrupt(
-                                        task.order,
-                                        task.firstTitle,
-                                        "总结合批时出错：${e.message ?: "未知错误"}。已完成部分已保存",
-                                    )
-                                    interrupt.updateAndGet { cur ->
-                                        if (cur == null || info.order < cur.order) info else cur
-                                    }
-                                }
+                        } catch (e: CancellationException) {
+                            cancelRef.compareAndSet(null, e)
+                            throw e
+                        } catch (e: AiPausedException) {
+                            pausedByUser.set(true)
+                            return@runWorkers
+                        } catch (e: MissingKeyException) {
+                            throw e
+                        } catch (e: Exception) {
+                            val info = ChapterInterrupt(
+                                task.order,
+                                task.firstTitle,
+                                "总结合批时出错：${e.message ?: "未知错误"}。已完成部分已保存",
+                            )
+                            interrupt.updateAndGet { cur ->
+                                if (cur == null || info.order < cur.order) info else cur
                             }
                         }
                     }

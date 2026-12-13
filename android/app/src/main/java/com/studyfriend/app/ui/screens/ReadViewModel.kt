@@ -9,7 +9,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.studyfriend.app.StudyApp
+import com.studyfriend.app.data.ReadFonts
 import com.studyfriend.app.data.SettingsRepository
+import android.net.Uri
 import com.studyfriend.app.data.db.BookmarkEntity
 import com.studyfriend.app.data.db.BookmarkWithChapter
 import com.studyfriend.app.data.db.BookProgress
@@ -35,8 +37,11 @@ import com.studyfriend.app.data.tts.TtsSourceKind
 import com.studyfriend.app.data.tts.TtsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -135,8 +140,23 @@ internal class ReadViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
     val fingerTrace: StateFlow<Boolean> = settings.readFingerTraceFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
-    val readFontFamilyId: StateFlow<String> = settings.readFontFamilyFlow()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsRepository.READ_FONT_DEFAULT)
+    /** 导入 / 删除字体后 +1，让 [readFont] 重新扫一遍本机字体目录 */
+    private val fontRevision = MutableStateFlow(0)
+
+    /** 阅读字体的当前选择与全部可选项（内置 + 本机导入的） */
+    val readFont: StateFlow<ReadFontSelection> =
+        combine(settings.readFontFamilyFlow(), fontRevision) { id, _ -> id }
+            .map { id ->
+                // 扫目录是文件 IO，放后台线程；选中的字体文件不在了（恢复备份、换机）就回到系统字体
+                withContext(Dispatchers.IO) {
+                    val options = ReadFonts.all(app)
+                    ReadFontSelection(
+                        selected = options.firstOrNull { it.id == id } ?: options.first { it.isSystem },
+                        options = options,
+                    )
+                }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ReadFontSelection())
     val readBrightnessSaved: StateFlow<Float> = settings.readBrightnessFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), -1f)
 
@@ -291,6 +311,54 @@ internal class ReadViewModel(
 
     fun saveFontFamily(id: String) {
         viewModelScope.launch { settings.saveReadFontFamily(id) }
+    }
+
+    /** 导入字体后的结果提示（成功，或被拒绝的原因）；看完由界面调 [clearFontMessage] */
+    var fontMessage by mutableStateOf<ReadFontMessage?>(null)
+        private set
+
+    /** 导入一个字体文件并直接切换过去；同一个文件重复导入不会存两份 */
+    fun importFont(uri: Uri) {
+        viewModelScope.launch {
+            val result = try {
+                ReadFonts.import(app, uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ReadFonts.ImportResult.Rejected("导入时出错，换一个文件再试")
+            }
+            when (result) {
+                is ReadFonts.ImportResult.Ok -> {
+                    settings.saveReadFontFamily(result.font.id)
+                    fontRevision.value++
+                    fontMessage = ReadFontMessage(
+                        if (result.alreadyExisted) {
+                            "这个字体之前导入过，已帮你选中"
+                        } else {
+                            "已导入「${result.font.label}」并切换过去"
+                        },
+                    )
+                }
+                is ReadFonts.ImportResult.Rejected -> {
+                    fontMessage = ReadFontMessage("导入失败：${result.reason}", isError = true)
+                }
+            }
+        }
+    }
+
+    fun clearFontMessage() {
+        fontMessage = null
+    }
+
+    /** 移除一个导入的字体；移除的正是当前在用的，就切回系统字体 */
+    fun deleteFont(id: String) {
+        viewModelScope.launch {
+            val wasSelected = readFont.value.selected?.id == id
+            if (ReadFonts.delete(app, id)) {
+                if (wasSelected) settings.saveReadFontFamily(SettingsRepository.READ_FONT_DEFAULT)
+                fontRevision.value++
+            }
+        }
     }
 
     fun toggleGistExpanded() {

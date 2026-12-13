@@ -20,7 +20,10 @@ import kotlinx.coroutines.launch
  * 刷新 TTS 模型状态、装载模型摘要——那些和「看日志、调节奏」无关。日志页是随时点开
  * 瞄一眼的一级页，不该背着设置页的全套 IO。
  *
- * 两个旋钮都只影响**之后新发起**的请求：已经在跑的批次照旧按启动时的节奏走。
+ * 「最大并发」**改动即时生效**（2026-12-13 老板诉求）：正在跑的任务立刻按新上限走——
+ * 调大马上多开，调小则等在途的请求跑完再减，不掐正在输出的请求。
+ * 三个合批大小只影响**之后新启动**的任务：正在跑的任务按启动时排好的批计划走完
+ * （批计划决定了断点续跑时怎么对缓存，中途改批会把已完成的对不上）。
  */
 class AiLogViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -51,68 +54,74 @@ class AiLogViewModel(app: Application) : AndroidViewModel(app) {
      * 而这个 VM 可能还活着（一级 tab 的 entry 会被保存），不刷新就会显示旧数字。
      */
     fun reload() {
-        viewModelScope.launch { aiConcurrency = repo.aiMaxConcurrency() }
-        viewModelScope.launch { roughBatch = repo.aiRoughBatch() }
-        viewModelScope.launch { noteBatch = repo.aiNoteBatch() }
-        viewModelScope.launch { summaryBatch = repo.aiSummaryBatch() }
+        viewModelScope.launch {
+            aiConcurrency = repo.aiMaxConcurrency()
+            roughBatch = repo.aiRoughBatch()
+            noteBatch = repo.aiNoteBatch()
+            summaryBatch = repo.aiSummaryBatch()
+        }
     }
 
     fun changeAiConcurrency(n: Int) {
         val clamped = n.coerceIn(AiConcurrency.MIN, AiConcurrency.MAX)
         if (clamped == aiConcurrency) return
         aiConcurrency = clamped
+        // 先广播：正在跑的任务这一刻就按新上限走，不用等落库
+        AiConcurrency.resizeAll(clamped)
         viewModelScope.launch {
             try {
                 repo.saveAiMaxConcurrency(clamped)
+                // 落库后补播一次：覆盖「广播之后、落库之前」刚起步、从库里读到旧值的任务
+                AiConcurrency.resizeAll(clamped)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 保存失败静默：重进页面回读真实值，不打断看日志
+                // 存不进去就退回库里的真实值：界面显示的和正在跑的任务保持一致
+                val real = runCatching { repo.aiMaxConcurrency() }.getOrDefault(clamped)
+                aiConcurrency = real
+                AiConcurrency.resizeAll(real)
             }
         }
     }
 
-    fun changeRoughBatch(n: Int) {
-        val clamped = n.coerceIn(AiBudgets.ROUGH_BATCH_MIN, AiBudgets.ROUGH_BATCH_MAX)
-        if (clamped == roughBatch) return
-        roughBatch = clamped
-        viewModelScope.launch {
-            try {
-                repo.saveAiRoughBatch(clamped)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 同上
-            }
-        }
-    }
+    fun changeRoughBatch(n: Int) = changeBatch(
+        AiBudgets.ROUGH_BATCH_MIN, AiBudgets.ROUGH_BATCH_MAX, n,
+        get = { roughBatch }, set = { roughBatch = it },
+        read = { repo.aiRoughBatch() }, save = { repo.saveAiRoughBatch(it) },
+    )
 
-    fun changeNoteBatch(n: Int) {
-        val clamped = n.coerceIn(AiBudgets.NOTE_BATCH_MIN, AiBudgets.NOTE_BATCH_MAX)
-        if (clamped == noteBatch) return
-        noteBatch = clamped
-        viewModelScope.launch {
-            try {
-                repo.saveAiNoteBatch(clamped)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 同上
-            }
-        }
-    }
+    fun changeNoteBatch(n: Int) = changeBatch(
+        AiBudgets.NOTE_BATCH_MIN, AiBudgets.NOTE_BATCH_MAX, n,
+        get = { noteBatch }, set = { noteBatch = it },
+        read = { repo.aiNoteBatch() }, save = { repo.saveAiNoteBatch(it) },
+    )
 
-    fun changeSummaryBatch(n: Int) {
-        val clamped = n.coerceIn(AiBudgets.SUMMARY_BATCH_MIN, AiBudgets.SUMMARY_BATCH_MAX)
-        if (clamped == summaryBatch) return
-        summaryBatch = clamped
+    fun changeSummaryBatch(n: Int) = changeBatch(
+        AiBudgets.SUMMARY_BATCH_MIN, AiBudgets.SUMMARY_BATCH_MAX, n,
+        get = { summaryBatch }, set = { summaryBatch = it },
+        read = { repo.aiSummaryBatch() }, save = { repo.saveAiSummaryBatch(it) },
+    )
+
+    /** 合批大小三项共用：先改界面再落库；存不进去就回读库里的真实值，别留一个没存上的数 */
+    private fun changeBatch(
+        min: Int,
+        max: Int,
+        n: Int,
+        get: () -> Int,
+        set: (Int) -> Unit,
+        read: suspend () -> Int,
+        save: suspend (Int) -> Unit,
+    ) {
+        val clamped = n.coerceIn(min, max)
+        if (clamped == get()) return
+        set(clamped)
         viewModelScope.launch {
             try {
-                repo.saveAiSummaryBatch(clamped)
+                save(clamped)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 同上
+                set(runCatching { read() }.getOrDefault(clamped))
             }
         }
     }

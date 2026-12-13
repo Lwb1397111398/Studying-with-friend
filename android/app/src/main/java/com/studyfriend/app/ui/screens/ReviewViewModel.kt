@@ -2,6 +2,7 @@ package com.studyfriend.app.ui.screens
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
@@ -31,9 +32,18 @@ import com.studyfriend.app.data.study.dedupeBookTerms
 import com.studyfriend.app.data.study.decodeCheckQuestions
 import com.studyfriend.app.data.study.latestWrongAttempts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.ZoneId
+
+/** 两个时间点是否落在同一个自然日（按设备时区）：复习页「换了一天没有」的判据 */
+internal fun sameCalendarDay(a: Long, b: Long): Boolean =
+    localDayOf(a) == localDayOf(b)
+
+private fun localDayOf(epochMs: Long) = Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()).toLocalDate()
 
 /**
  * 复习中心 ViewModel（第 2 期架构解耦）：
@@ -42,14 +52,21 @@ import kotlinx.coroutines.withContext
  */
 internal class ReviewViewModel(
     private val app: StudyApp,
+    now: Long = System.currentTimeMillis(),
 ) : ViewModel() {
 
     private val repo = BookRepository(app.database, app.filesDir)
     private val db = app.database
     private val settings = app.settingsRepo
 
-    /** 进页固化的当前时间点（跨天停留不自动翻转到期列表，保持 M6 决策 #11 口径） */
-    val now: Long = System.currentTimeMillis()
+    /**
+     * 今日复习的时间点。跨天停留在页面上不自动翻转到期列表（M6 决策 #11 口径不变），
+     * 但离开再回来时已经换了一天就按新的一天重取（2026-12-13）：底部 tab 的 ViewModel
+     * 不随切页销毁，以前隔天回到这页看到的还是昨天的到期列表。
+     */
+    var now by mutableLongStateOf(now)
+        private set
+    private var dueJob: Job? = null
 
     var tab by mutableIntStateOf(0)
         private set
@@ -94,18 +111,42 @@ internal class ReviewViewModel(
             sortMode = settings.readReviewSortMode()
             recomputeSortedDue()
         }
+        observeDueList()
         viewModelScope.launch {
+            db.studyLoopDao().allDoubtsWithBookFlow().collect { rows ->
+                doubts = rows
+                refreshStats()
+            }
+        }
+    }
+
+    /** 按当前 [now] 订阅到期列表；[onEnter] 换日后带着新的时间点重新订阅 */
+    private fun observeDueList() {
+        dueJob?.cancel()
+        dueJob = viewModelScope.launch {
             repo.dueListWithBookFlow(now).collect { list ->
                 dueList = list
                 recomputeSortedDue()
                 refreshContinueBookIfEmpty()
             }
         }
-        viewModelScope.launch {
-            db.studyLoopDao().allDoubtsWithBookFlow().collect { rows ->
-                doubts = rows
-                refreshStats()
-            }
+    }
+
+    /**
+     * 重新进入复习页（切回这个 tab、或从阅读页返回）时调用：
+     * - 换了自然日 → [now] 更新，到期列表按新时间点重取；同一天内不动（随机排序不重排）。
+     * - 统计与当前页签的数据重读：读完书回来「今日分钟数」要跟上，刚做错的题要出现在错题本。
+     */
+    fun onEnter(atMs: Long = System.currentTimeMillis()) {
+        if (!sameCalendarDay(now, atMs)) {
+            now = atMs
+            observeDueList()
+            recomputeSortedDue()
+        }
+        refreshStats()
+        when (tab) {
+            1 -> loadWrongBook()
+            2 -> loadTerms()
         }
     }
 

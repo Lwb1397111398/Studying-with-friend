@@ -18,9 +18,7 @@ import com.studyfriend.app.data.db.ParagraphEntity
 import com.studyfriend.app.data.db.StudyDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -180,50 +178,47 @@ class RoughReadPlanner(
             }
             // 共享游标 worker 池：谁空谁领下一块，块数少于并发数时不会空转
             try {
-                coroutineScope {
-                    repeat(minOf(aiGate.max, blocks.size)) {
-                        launch {
-                            // 熔断/暂停后不再领新块：整批立刻停，在途块跑完正常落库
-                            while (interrupt.get() == null && !aiGate.isStopping) {
-                                val bi = nextIdx.getAndIncrement()
-                                if (bi >= blocks.size) return@launch
-                                coroutineContext.ensureActive()
-                                val block = blocks[bi]
-                                // 断点续跑：全块已标注且非 force → 零调用跳过
-                                if (!force && block.paragraphs.all { it.aiAction != AiAction.NONE.name }) {
-                                    skippedCount.incrementAndGet()
-                                    val doneNow = doneCount.incrementAndGet()
-                                    progressLock.withLock { onProgress(doneNow, blocks.size, skippedCount.get()) }
-                                    continue
-                                }
-                                try {
-                                    val outcome = runBlockWithRetry(
-                                        block, bi, systemPrompt, blocks.size, chapterChars, noteLlm, aiGate,
-                                    )
-                                    coroutineContext.ensureActive() // 重试间隙取消：立即退出，已完成块保留
-                                    applyDecisions(db, block.paragraphs, outcome.decisions)
-                                    blockGists[bi] = outcome.plan.gist.take(200)
-                                    blockTerms[bi] = outcome.plan.keyTerms.take(10)
-                                        .map { KeyTermsCodec.TermPlain(it.term.take(30), it.plain.take(60)) }
-                                    val doneNow = doneCount.incrementAndGet()
-                                    progressLock.withLock { onProgress(doneNow, blocks.size, skippedCount.get()) }
-                                } catch (e: CancellationException) {
-                                    cancelRef.compareAndSet(null, e)
-                                    throw e
-                                } catch (e: AiPausedException) {
-                                    pausedByUser.set(true)
-                                    return@launch
-                                } catch (e: Exception) {
-                                    // 中断点取最小失败块序号（多 lane 并发下与串行「中断于第 N 块」对齐）；
-                                    // 设上之后其他 lane 不再领新块，在途块跑完正常落库
-                                    val info = BlockInterrupt(
-                                        bi + 1,
-                                        e.message ?: (e::class.simpleName ?: "未知错误"),
-                                    )
-                                    interrupt.updateAndGet { cur ->
-                                        if (cur == null || info.atBlock < cur.atBlock) info else cur
-                                    }
-                                }
+                // 工人数随「最大并发」弹性变化：起步开 min(上限, 块数) 个，运行中把上限调大且还有块没领时自动补人
+                aiGate.runWorkers(blocks.size, remaining = { nextIdx.get() < blocks.size }) {
+                    // 熔断/暂停后不再领新块：整批立刻停，在途块跑完正常落库
+                    while (interrupt.get() == null && !aiGate.isStopping) {
+                        val bi = nextIdx.getAndIncrement()
+                        if (bi >= blocks.size) return@runWorkers
+                        coroutineContext.ensureActive()
+                        val block = blocks[bi]
+                        // 断点续跑：全块已标注且非 force → 零调用跳过
+                        if (!force && block.paragraphs.all { it.aiAction != AiAction.NONE.name }) {
+                            skippedCount.incrementAndGet()
+                            val doneNow = doneCount.incrementAndGet()
+                            progressLock.withLock { onProgress(doneNow, blocks.size, skippedCount.get()) }
+                            continue
+                        }
+                        try {
+                            val outcome = runBlockWithRetry(
+                                block, bi, systemPrompt, blocks.size, chapterChars, noteLlm, aiGate,
+                            )
+                            coroutineContext.ensureActive() // 重试间隙取消：立即退出，已完成块保留
+                            applyDecisions(db, block.paragraphs, outcome.decisions)
+                            blockGists[bi] = outcome.plan.gist.take(200)
+                            blockTerms[bi] = outcome.plan.keyTerms.take(10)
+                                .map { KeyTermsCodec.TermPlain(it.term.take(30), it.plain.take(60)) }
+                            val doneNow = doneCount.incrementAndGet()
+                            progressLock.withLock { onProgress(doneNow, blocks.size, skippedCount.get()) }
+                        } catch (e: CancellationException) {
+                            cancelRef.compareAndSet(null, e)
+                            throw e
+                        } catch (e: AiPausedException) {
+                            pausedByUser.set(true)
+                            return@runWorkers
+                        } catch (e: Exception) {
+                            // 中断点取最小失败块序号（多 lane 并发下与串行「中断于第 N 块」对齐）；
+                            // 设上之后其他 lane 不再领新块，在途块跑完正常落库
+                            val info = BlockInterrupt(
+                                bi + 1,
+                                e.message ?: (e::class.simpleName ?: "未知错误"),
+                            )
+                            interrupt.updateAndGet { cur ->
+                                if (cur == null || info.atBlock < cur.atBlock) info else cur
                             }
                         }
                     }

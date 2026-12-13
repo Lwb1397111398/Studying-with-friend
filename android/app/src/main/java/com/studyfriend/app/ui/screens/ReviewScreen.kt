@@ -106,6 +106,9 @@ fun ReviewScreen(
 ) {
     val app = LocalContext.current.applicationContext as StudyApp
     val vm: ReviewViewModel = viewModel(factory = ReviewViewModel.factory(app))
+    // 页面状态跟着底部 tab 一直活着：每次重新进 composition（切回 tab / 从阅读页返回）
+    // 都让 ViewModel 对一次「换天没有、读完书回来没有」，再决定刷新哪些数据
+    LaunchedEffect(Unit) { vm.onEnter() }
     val isExpanded = LocalWindowWidthSizeClass.current.isExpanded
     val termContext = LocalContext.current
 

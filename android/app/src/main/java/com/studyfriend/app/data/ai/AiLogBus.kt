@@ -19,6 +19,10 @@ enum class AiLogState {
     CANCELLED,
 }
 
+/** 已到终态（完成 / 失败 / 取消）：不会再更新，可以被条数上限裁掉、被「清空」清掉 */
+val AiLogState.isFinished: Boolean
+    get() = this == AiLogState.DONE || this == AiLogState.ERROR || this == AiLogState.CANCELLED
+
 /** 一次 AI 网络请求的实时日志。chatJson 降档重试会落多条——真实反映实际打了几次请求。 */
 data class AiLogSession(
     val id: Long,
@@ -181,9 +185,18 @@ object AiLogBus {
         it.copy(state = AiLogState.CANCELLED, endMs = System.currentTimeMillis())
     }
 
-    /** 清空全部记录（日志页按钮；单测隔离也用它） */
+    /** 清空全部记录（单测隔离用；日志页按钮走 [clearFinished]） */
     fun clear() = synchronized(lock) {
         sessions.clear()
+        publishLocked()
+    }
+
+    /**
+     * 清掉已经结束的记录，正在跑的留着（日志页「清空」按钮）。
+     * 运行中按一下，在途请求的卡片不会消失——否则请求还在跑、页面上却找不到它了。
+     */
+    fun clearFinished() = synchronized(lock) {
+        sessions.removeAll { it.state.isFinished }
         publishLocked()
     }
 
@@ -191,13 +204,23 @@ object AiLogBus {
         val idx = sessions.indexOfFirst { it.id == id }
         if (idx >= 0) {
             sessions[idx] = fn(sessions[idx])
+            // 刚结束的请求让列表回到上限内（在途期间为了不丢卡片可能暂时超限）
+            trimLocked()
             publishLocked()
         }
     }
 
-    /** 上限裁最旧（列表头=最新，从尾部裁） */
+    /**
+     * 上限裁最旧（列表头=最新，从尾部裁）。**还没结束的请求不裁**（2026-12-13）：
+     * 它们之后还要继续更新，裁掉后卡片消失但请求照跑，页头「正在干活」的计数也对不上。
+     * 同时在途的请求比上限还多时列表会暂时超限，等它们各自结束再由 [update] 裁回来。
+     */
     private fun trimLocked() {
-        while (sessions.size > SESSIONS_MAX) sessions.removeAt(sessions.size - 1)
+        var i = sessions.size - 1
+        while (sessions.size > SESSIONS_MAX && i >= 0) {
+            if (sessions[i].state.isFinished) sessions.removeAt(i)
+            i--
+        }
     }
 
     private fun publishLocked() {

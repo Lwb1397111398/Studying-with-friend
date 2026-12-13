@@ -91,8 +91,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.Font
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -102,7 +100,6 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.studyfriend.app.R
 import com.studyfriend.app.StudyApp
 import com.studyfriend.app.data.SettingsRepository
 import com.studyfriend.app.data.db.ChapterEntity
@@ -198,12 +195,8 @@ fun ReadScreen(
     val readingTheme = remember(readThemeId) { ReadingTheme.byId(readThemeId) }
     val volumeKey by vm.volumeKey.collectAsStateWithLifecycle()
     val fingerTrace by vm.fingerTrace.collectAsStateWithLifecycle()
-    val readFontFamilyId by vm.readFontFamilyId.collectAsStateWithLifecycle()
-    val readFontFamily = remember(readFontFamilyId) {
-        if (readFontFamilyId == SettingsRepository.READ_FONT_LXGW) {
-            FontFamily(Font(R.font.lxgw_wenkai_lite_regular))
-        } else null
-    }
+    val readFont by vm.readFont.collectAsStateWithLifecycle()
+    val readFontFamily = remember(readFont.selected) { readFontFamilyOf(readFont.selected) }
     val readBrightnessSaved by vm.readBrightnessSaved.collectAsStateWithLifecycle()
     LaunchedEffect(readBrightnessSaved) {
         vm.syncBrightnessFromSaved(readBrightnessSaved)
@@ -1165,8 +1158,12 @@ fun ReadScreen(
                     onThemeChange = { vm.saveTheme(it) },
                     volumeKey = volumeKey,
                     onVolumeKeyChange = { vm.saveVolumeKey(it) },
-                    fontFamilyId = readFontFamilyId,
+                    font = readFont,
                     onFontFamilyChange = { vm.saveFontFamily(it) },
+                    onImportFont = { vm.importFont(it) },
+                    onFontDelete = { vm.deleteFont(it) },
+                    fontMessage = vm.fontMessage,
+                    onFontMessageShown = { vm.clearFontMessage() },
                     brightness = vm.readBrightness,
                     onBrightnessChange = { vm.updateBrightnessPreview(it) },
                     onChange = { size, line -> vm.updateFontAndLineHeight(size, line) },

@@ -86,7 +86,7 @@ internal suspend fun runChapterSteps(
     } catch (e: AiPausedException) {
         return ChapterStepsOutcome(e.message ?: AiPausedException.PAUSED_MESSAGE, skips, paused = true)
     } catch (e: MissingKeyException) {
-        throw e // launchTask 统一映射 Failed(keyIssue=true)，UI 引导去设置
+        throw e // launchTask 统一映射 Failed(keyIssue=true)，UI 引导去「AI 模型」页填 Key
     } catch (e: PlannerException) {
         skips.add("粗读未完成（${e.message ?: "本章无正文内容"}）")
     } catch (e: Exception) {

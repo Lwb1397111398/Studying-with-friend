@@ -1,10 +1,14 @@
 package com.studyfriend.app.ui
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import com.studyfriend.app.StudyApp
@@ -22,6 +26,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -172,5 +177,91 @@ class M5UiSmokeTest {
         assertEquals("CORRECT", attempt.verdict)
         assertEquals("无、限制、完全", attempt.answer)
         assertEquals("按年龄界限记", attempt.feedback)
+    }
+
+    // ---------- 5. 自评连点保护（2026-12-13）：同一档连点只记一条，换一档才是新的一次 ----------
+
+    @Test
+    fun quiz_tappingTheSameVerdictTwiceRecordsOnce(): Unit = runBlocking {
+        db.chapterAssetDao().upsert(
+            ChapterAssetEntity(
+                chapterId = chapterId,
+                summaryMd = "总结。",
+                mindmapTree = "民事行为能力\n\t三档划分",
+                mindmapJson = null,
+                memoryMd = "记忆。",
+                chainMd = "串联。",
+                quizJson = QuizCodec.encode(
+                    listOf(QuizQuestion("RECALL", "三档分别是什么？", "无、限制、完全", "按年龄界限记")),
+                ),
+                model = "test-model", promptVersion = "summary-pack-v1", createdAt = 1L,
+            ),
+        )
+        setContent()
+        awaitText("自测")
+        compose.onNodeWithText("自测").performClick()
+        awaitText("三档分别是什么？")
+        compose.onNodeWithText("三档分别是什么？").performClick() // 展开题卡
+        compose.onNode(hasSetTextAction()).performTextInput("无、限制、完全")
+        compose.onNodeWithText("对答案").performClick()
+        awaitText("参考答案：无、限制、完全")
+
+        // 手抖连点两下「答错」
+        compose.onNodeWithText("答错").performClick()
+        compose.onNodeWithText("答错").performClick()
+        withTimeout(5_000) {
+            while (db.quizAttemptDao().byChapter(chapterId).isEmpty()) delay(50)
+        }
+        delay(300) // 给可能迟到的第二条留出落库时间
+        assertEquals("连点两下只记一条作答", 1, db.quizAttemptDao().byChapter(chapterId).size)
+        awaitText("上次：答错")
+
+        // 换一档评价才是新的一次作答
+        compose.onNodeWithText("模糊").performClick()
+        withTimeout(5_000) {
+            while (db.quizAttemptDao().byChapter(chapterId).size < 2) delay(50)
+        }
+        assertEquals("PARTIAL", db.quizAttemptDao().byChapter(chapterId).last().verdict)
+    }
+
+    // ---------- 6. 总结文字可长按选择后，〔p编号〕胶囊照旧可点（2026-12-13） ----------
+
+    @Test
+    fun summary_paraRefChipStillWorksInsideTheSelectionBox(): Unit = runBlocking {
+        db.chapterAssetDao().upsert(
+            ChapterAssetEntity(
+                chapterId = chapterId,
+                // 两颗胶囊各占一行：Robolectric 下字宽极窄，同一行会叠在一起
+                summaryMd = "本章总结如下。\n第一处依据〔p0〕。\n第二处依据〔p1〕。",
+                mindmapTree = "民事行为能力\n\t三档划分",
+                mindmapJson = null,
+                memoryMd = "记忆。",
+                chainMd = "串联。",
+                quizJson = "[]",
+                model = "test-model", promptVersion = "summary-pack-v1", createdAt = 1L,
+            ),
+        )
+        var opened: Long? = null
+        compose.setContent {
+            StudyFriendTheme {
+                ChapterAssetsScreen(chapterId = chapterId, onBack = {}, onOpenPara = { _, paraId -> opened = paraId })
+            }
+        }
+        awaitText("本章总结如下。")
+        // Robolectric 下嵌在文字里的胶囊，语义节点报的位置是 0×0，performClick 会点到别处；
+        // 改按它所在那一行的实际坐标点（逐点扫描实测：胶囊占行首横向 6..30，纵向整行高度）
+        val line = compose.onNodeWithText("第一处依据", substring = true, useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
+        compose.onRoot().performTouchInput { click(Offset(line.left + 22f, line.center.y)) }
+        // 跳转回调切回主线程才触发：测试线程每轮要让主线程消息队列转一圈
+        withTimeout(5_000) { while (opened == null) { compose.waitForIdle(); delay(20) } }
+        assertEquals("胶囊点击把第 0 段的 id 交给了跳转回调", db.paragraphDao().byChapter(chapterId).single().id, opened)
+
+        // 对照：点同一行里胶囊之外的普通文字不触发跳转（选择框没把整行变成点击目标）
+        opened = null
+        compose.onRoot().performTouchInput { click(Offset(line.left + 60f, line.center.y)) }
+        compose.waitForIdle()
+        delay(120)
+        assertNull("点普通文字不该跳转", opened)
     }
 }

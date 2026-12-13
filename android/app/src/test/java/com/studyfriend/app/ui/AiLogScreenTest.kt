@@ -8,6 +8,7 @@ import com.studyfriend.app.data.ai.AiLogSession
 import com.studyfriend.app.data.ai.AiLogState
 import com.studyfriend.app.ui.screens.AiLogCard
 import com.studyfriend.app.ui.screens.AiPauseControlCard
+import com.studyfriend.app.ui.screens.concurrencyNote
 import com.studyfriend.app.ui.screens.timingLine
 import com.studyfriend.app.ui.screens.volumeLine
 import com.studyfriend.app.ui.theme.StudyFriendTheme
@@ -241,5 +242,20 @@ class AiLogScreenTest {
         compose.onNodeWithText("点开看已保留内容", substring = true).assertExists()
         compose.onNodeWithText("点开看已保留内容", substring = true).performClick()
         compose.onNodeWithText("实际输出完整未丢失", substring = true).assertExists()
+    }
+
+    /** 并发调小后的过渡提示：只在「在途数高于新上限」这段窗口出现，文案要把规则说清楚 */
+    @Test
+    fun concurrencyNote_onlyShowsWhileInFlightExceedsNewLimit() {
+        assertNull("没超上限：不占位", concurrencyNote(limit = 4, inFlight = 4))
+        assertNull("没有任务在跑", concurrencyNote(limit = 3, inFlight = 0))
+        assertEquals(
+            "已调小：在途 5 路照常跑完、不打断；跑完的前 1 路不补位，之后保持 4 路",
+            concurrencyNote(limit = 4, inFlight = 5),
+        )
+        assertEquals(
+            "已调小：在途 9 路照常跑完、不打断；跑完的前 7 路不补位，之后保持 2 路",
+            concurrencyNote(limit = 2, inFlight = 9),
+        )
     }
 }
